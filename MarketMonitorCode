@@ -1,0 +1,2853 @@
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <SPI.h>
+#include <lvgl.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <time.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <esp_heap_caps.h>
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  static void ledc_compat_attach(uint8_t pin, uint32_t freq, uint8_t bits) {
+    ledcAttach(pin, freq, bits);
+  }
+  static void ledc_compat_write(uint8_t pin, uint32_t duty) {
+    ledcWrite(pin, duty);
+  }
+#else
+  #define LEDC_BL_CHANNEL 0
+  static void ledc_compat_attach(uint8_t pin, uint32_t freq, uint8_t bits) {
+    ledcSetup(LEDC_BL_CHANNEL, freq, bits);
+    ledcAttachPin(pin, LEDC_BL_CHANNEL);
+  }
+  static void ledc_compat_write(uint8_t pin, uint32_t duty) {
+    (void)pin;
+    ledcWrite(LEDC_BL_CHANNEL, duty);
+  }
+#endif
+
+#define TFT_BL_PIN    21
+#define TOUCH_MOSI    32
+#define TOUCH_MISO    39
+#define TOUCH_CLK     25
+#define TOUCH_CS_PIN  33
+#define TOUCH_IRQ     36
+#define SCR_W  320
+#define SCR_H  240
+
+static constexpr size_t BUF_LINES = 10;
+static constexpr size_t BUF_BYTES = SCR_W * BUF_LINES * 2u;
+static uint32_t gDrawBuf[(BUF_BYTES + 3) / 4];
+
+#define FW_VERSION      "9.6.0"
+#define APP_NAME        "CYD Stock Monitor"
+#define YF_BASE         "https://query1.finance.yahoo.com/v8/finance/chart/"
+#define NTP_SERVER1     "pool.ntp.org"
+#define NTP_SERVER2     "time.google.com"
+#define TZ_STRING       "EST5EDT,M3.2.0,M11.1.0"
+#define MAX_STOCKS      6
+#define MAX_CHART_PTS   60
+#define PERIOD_COUNT    5
+
+#define JSON_FILTER_SIZE  1024
+#define JSON_PARSE_SIZE   65536
+
+#define RAW_MAX_PTS      600
+
+#define META_BUF_SZ      2048
+
+#define HEAP_MIN_DOC     20000
+
+#define HOLD_MS  600
+
+#define NAV_DOT_RESERVE  18
+
+#define MAX_VALID_PRICE  1e7f
+
+#define NAV_Y    0
+#define NAV_H    38
+#define INFO_Y   38
+#define INFO_H   70
+#define CHART_Y  108
+#define CHART_H  94
+#define TIME_Y   202
+#define TIME_H   38
+
+const struct { const char* name; const char* ticker; } COMPANY_DB[] = {
+  {"Apple","AAPL"},{"Microsoft","MSFT"},{"Google","GOOGL"},
+  {"Amazon","AMZN"},{"Tesla","TSLA"},{"Meta","META"},
+  {"NVIDIA","NVDA"},{"Intel","INTC"},{"AMD","AMD"},
+  {"Broadcom","AVGO"},{"Qualcomm","QCOM"},{"Cisco","CSCO"},
+  {"JPMorgan","JPM"},{"Bank of America","BAC"},{"Wells Fargo","WFC"},
+  {"Goldman Sachs","GS"},{"Morgan Stanley","MS"},{"Citigroup","C"},
+  {"Berkshire","BRK.B"},{"Visa","V"},{"Mastercard","MA"},
+  {"PayPal","PYPL"},{"Square","SQ"},
+  {"Pfizer","PFE"},{"Moderna","MRNA"},{"J&J","JNJ"},
+  {"AbbVie","ABBV"},{"Eli Lilly","LLY"},{"Merck","MRK"},
+  {"Coca-Cola","KO"},{"PepsiCo","PEP"},{"Monster","MNST"},
+  {"Starbucks","SBUX"},{"McDonald's","MCD"},{"Chipotle","CMG"},
+  {"Netflix","NFLX"},{"Disney","DIS"},{"Warner Bros","WBD"},
+  {"Marvell","MRVL"},{"Micron","MU"},{"Corsair","CRSR"},
+  {"App Materials","AMAT"},{"ASML","ASML"},{"TSMC","TSM"},
+  {"Boeing","BA"},{"Lockheed","LMT"},{"Northrop","NOC"},
+  {"Gen Dynamics","GD"},{"Raytheon","RTX"},
+  {"Ford","F"},{"GM","GM"},{"Toyota","TM"},{"Honda","HMC"},
+  {"Lucid","LCID"},{"Rivian","RIVN"},{"Nikola","NKLA"},
+  {"XPeng","XPEV"},{"Li Auto","LI"},{"NIO","NIO"},
+  {"United Air","UAL"},{"Delta","DAL"},{"Southwest","LUV"},
+  {"American Air","AAL"},{"JetBlue","JBLU"},
+  {"Uber","UBER"},{"Lyft","LYFT"},{"Airbnb","ABNB"},
+  {"Booking","BKNG"},{"Expedia","EXPE"},{"TripAdvisor","TRIP"},
+  {"Reddit","RDDT"},{"Snapchat","SNAP"},{"Pinterest","PINS"},
+  {"Spotify","SPOT"},{"SiriusXM","SIRI"},
+  {"S&P 500","SPY"},{"Nasdaq","QQQ"},{"Dow 30","DIA"},
+  {"Russell 2K","IWM"},{"VTI","VTI"},{"VOO","VOO"},
+  {"VEA","VEA"},{"VWO","VWO"},{"BND","BND"},
+};
+#define COMPANY_COUNT (sizeof(COMPANY_DB)/sizeof(COMPANY_DB[0]))
+
+static char s_compOptions[5120];
+
+struct Theme {
+  lv_color_t bg, surface, dim, border;
+  lv_color_t textPrimary, textSecondary;
+  lv_color_t accent, accentDark, danger;
+};
+
+static Theme darkTheme = {
+  lv_color_hex(0x0B0F14), lv_color_hex(0x111820),
+  lv_color_hex(0x1C2530), lv_color_hex(0x1E2A38),
+  lv_color_hex(0xFFFFFF), lv_color_hex(0x8A96A3),
+  lv_color_hex(0x00E676), lv_color_hex(0x00C853),
+  lv_color_hex(0xFF5252)
+};
+
+static Theme lightTheme = {
+  lv_color_hex(0xF8FAFC), lv_color_hex(0xEFF3F7),
+  lv_color_hex(0xE2E8F0), lv_color_hex(0xCBD5E1),
+  lv_color_hex(0x0F172A), lv_color_hex(0x475569),
+  lv_color_hex(0x10B981), lv_color_hex(0x059669),
+  lv_color_hex(0xDC2626)
+};
+
+bool   lightMode = false;
+Theme* T = &darkTheme;
+
+#define TS_MINX 200
+#define TS_MAXX 3800
+#define TS_MINY 300
+#define TS_MAXY 3700
+
+struct FeatureFlags {
+  bool showMarketLine;
+  bool autoRotate;
+  int  autoRotateSecs;
+  bool chartFillArea;
+  bool showMarketBadge;
+  bool showGridLines;
+  bool showRangeBar;
+  bool showVolume;
+  int  brightnessLevel;
+  int  refreshIntervalSec;
+};
+
+FeatureFlags features = {
+  true, false, 5, true, true, true, true, false, 220, 30,
+};
+
+struct StockInfo {
+  char  symbol[12];
+  float price;
+  float change;
+  float changePct;
+  float prevClose;
+  float dayHigh;
+  float dayLow;
+  float openPrice;
+  long  volume;
+  bool  valid;
+  bool  marketOpen;
+  char  marketState[12];
+  char  lastUpdateTime[12];
+  int   marketOpenIdx;
+};
+
+struct ChartData {
+  float prices[MAX_CHART_PTS];
+  int   count;
+  float minPrice;
+  float maxPrice;
+};
+
+struct CacheEntry {
+  StockInfo    info;
+  ChartData    chart;
+  bool         fetched;
+  unsigned long fetchedAtMs;
+};
+CacheEntry gCache[MAX_STOCKS][PERIOD_COUNT];
+
+volatile bool pendingMainScreen      = false;
+volatile bool pendingSettingsScreen  = false;
+volatile bool pendingSettingsRebuild = false;
+static bool   mainNeedsRebuildOnReturn = false;
+
+TFT_eSPI            tft = TFT_eSPI();
+SPIClass            touchSPI(HSPI);
+XPT2046_Touchscreen touch(TOUCH_CS_PIN, TOUCH_IRQ);
+Preferences         prefs;
+
+char wifiSSID[64] = "";
+char wifiPass[64] = "";
+bool wifiConnected = false;
+
+char stockSymbols[MAX_STOCKS][12];
+int  stockCount    = 0;
+int  selectedStock = 0;
+
+StockInfo stockInfo = {};
+ChartData chartData = {};
+
+const char* PERIOD_RANGE[]    = { "1d","5d","1mo","1y","5y" };
+const char* PERIOD_INTERVAL[] = { "2m","60m","1d","1wk","1mo" };
+const char* PERIOD_LABELS[]   = { "1D","1W","1M","1Y","5Y" };
+int  selectedPeriod = 0;
+
+enum AppState { STATE_MAIN, STATE_SETTINGS, STATE_WIFI_PORTAL };
+AppState appState = STATE_MAIN;
+
+SemaphoreHandle_t dataMutex  = nullptr;
+SemaphoreHandle_t cacheMutex = nullptr;
+TaskHandle_t fetchTaskHandle = nullptr;
+
+static bool     touchPhysical    = false;
+static bool     touchLvglPressed = false;
+static bool     touchConsumed    = false;
+static int      touchX = 0, touchY = 0;
+static unsigned long touchReleasedMs = 0;
+#define TOUCH_DEBOUNCE_MS 200
+
+static bool          s_holdActive  = false;
+static unsigned long s_holdStartMs = 0;
+
+volatile bool needsUIRefresh   = false;
+volatile bool needsChartRedraw = false;
+volatile bool dataLoading      = false;
+volatile bool fetchError       = false;
+bool          inWiFiPortal     = false;
+
+volatile unsigned long lastRotateMs  = 0;
+volatile unsigned long lastRefreshMs = 0;
+
+static bool  flipActive  = false;
+static int   flipStep    = 0;
+static const int FLIP_STEPS = 8;
+static unsigned long flipLastMs = 0;
+static char  flipTo[28]   = "";
+static const char FLIP_CHARS[] = "0123456789.,$%-+ ";
+
+lv_display_t* lvgl_disp        = nullptr;
+lv_indev_t*   lvgl_indev       = nullptr;
+lv_obj_t*     mainScreen       = nullptr;
+lv_obj_t*     settingsScreen   = nullptr;
+lv_obj_t*     wifiPortalScreen = nullptr;
+
+lv_obj_t* lbl_symbol    = nullptr;
+lv_obj_t* lbl_price     = nullptr;
+lv_obj_t* lbl_arrow     = nullptr;
+lv_obj_t* lbl_change    = nullptr;
+lv_obj_t* lbl_status    = nullptr;
+lv_obj_t* lbl_badge     = nullptr;
+lv_obj_t* lbl_lastupd   = nullptr;
+lv_obj_t* lbl_volume    = nullptr;
+lv_obj_t* lbl_range     = nullptr;
+lv_obj_t* chartWidget   = nullptr;
+
+lv_obj_t* lbl_brightness_val  = nullptr;
+lv_obj_t* lbl_refresh_val     = nullptr;
+lv_obj_t* lbl_rotate_val      = nullptr;
+
+lv_obj_t* settingsMsgLabel     = nullptr;
+lv_obj_t* settingsCompDropdown = nullptr;
+lv_obj_t* settingsSearchTA     = nullptr;
+lv_obj_t* settingsKeyboard     = nullptr;
+
+void setupDisplay();
+void setupLVGL();
+void doCreateMainScreen();
+void doPopulateMainScreen();
+void doCreateSettingsScreen();
+void updateUILabels();
+void updateChartSeries();
+void handleTouchEvent();
+bool fetchStockData(const char* sym, const char* range,
+                    const char* interval, int sIdx, int pIdx);
+bool fetch1DStreaming(const char* symbol, int sIdx, int pIdx);
+bool fetchWithJsonDoc(const char* symbol, const char* range,
+                      const char* interval, int sIdx, int pIdx,
+                      size_t docSize);
+void fetchTask(void* pv);
+void loadPrefs();
+void savePrefs();
+void addStock(const char* sym);
+void removeStock(int idx);
+void showWiFiPortal();
+bool connectWiFi();
+void getTimeString(char* buf, int len);
+void applyBrightness(int level);
+void triggerFlipAnim(const char* to);
+void tickFlipAnim();
+void rebuildSettingsInPlace();
+void nullMainHandles();
+const char* getMarketStateByTime();
+
+static void onTickerBtnClick(lv_event_t* e);
+static void onPeriodBtnClick(lv_event_t* e);
+static void onSettingsBack(lv_event_t* e);
+static void onSettingsAddStock(lv_event_t* e);
+static void onSettingsRemoveStock(lv_event_t* e);
+static void onSettingsWiFi(lv_event_t* e);
+static void onSettingsTheme(lv_event_t* e);
+static void onCompanySelect(lv_event_t* e);
+static void onToggleMarketLine(lv_event_t* e);
+static void onToggleAutoRotate(lv_event_t* e);
+static void onToggleChartFill(lv_event_t* e);
+static void onToggleMarketBadge(lv_event_t* e);
+static void onToggleGridLines(lv_event_t* e);
+static void onToggleRangeBar(lv_event_t* e);
+static void onToggleVolume(lv_event_t* e);
+static void onBrightnessSlider(lv_event_t* e);
+static void onRefreshSlider(lv_event_t* e);
+static void onRotateSlider(lv_event_t* e);
+static void onDropdownOpened(lv_event_t* e);
+static void onTextareaFocused(lv_event_t* e);
+static void onTextareaDefocused(lv_event_t* e);
+static void onKeyboardReady(lv_event_t* e);
+
+static void lvgl_flush_cb(lv_display_t* disp,
+                           const lv_area_t* area, uint8_t* color_p) {
+  uint32_t w = area->x2 - area->x1 + 1;
+  uint32_t h = area->y2 - area->y1 + 1;
+  tft.startWrite();
+  tft.setAddrWindow(area->x1, area->y1, w, h);
+  tft.pushColors((uint16_t*)color_p, w * h, true);
+  tft.endWrite();
+  lv_disp_flush_ready(disp);
+}
+
+static void lvgl_read_cb(lv_indev_t*, lv_indev_data_t* data) {
+  if (touchPhysical) {
+    data->point.x = touchX;
+    data->point.y = touchY;
+    data->state   = LV_INDEV_STATE_PRESSED;
+    if (touchLvglPressed) {
+      touchConsumed    = true;
+      touchLvglPressed = false;
+    }
+  } else {
+    data->state = LV_INDEV_STATE_RELEASED;
+  }
+}
+
+static void makeBase(lv_obj_t* obj) {
+  lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(obj, 0, 0);
+  lv_obj_set_style_outline_width(obj, 0, 0);
+  lv_obj_set_style_pad_all(obj, 0, 0);
+  lv_obj_set_style_radius(obj, 0, 0);
+  lv_obj_set_style_shadow_width(obj, 0, 0);
+  lv_obj_set_scrollbar_mode(obj, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(obj, LV_DIR_NONE);
+}
+
+static void makeSolid(lv_obj_t* obj, lv_color_t col) {
+  lv_obj_set_style_bg_color(obj, col, 0);
+  lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(obj, 0, 0);
+  lv_obj_set_style_outline_width(obj, 0, 0);
+  lv_obj_set_style_radius(obj, 0, 0);
+  lv_obj_set_style_shadow_width(obj, 0, 0);
+  lv_obj_set_scrollbar_mode(obj, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(obj, LV_DIR_NONE);
+}
+
+static void makeCleanBtn(lv_obj_t* btn, lv_color_t bg) {
+  lv_obj_set_style_bg_color(btn, bg, 0);
+  lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(btn, 0, 0);
+  lv_obj_set_style_border_opa(btn, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_outline_width(btn, 0, 0);
+  lv_obj_set_style_outline_opa(btn, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_shadow_width(btn, 0, 0);
+  lv_obj_set_style_shadow_opa(btn, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_pad_all(btn, 0, 0);
+  lv_obj_set_style_bg_color(btn, bg, LV_STATE_PRESSED);
+  lv_obj_set_style_bg_opa(btn, LV_OPA_80, LV_STATE_PRESSED);
+  lv_obj_set_style_border_width(btn, 0, LV_STATE_PRESSED);
+  lv_obj_set_style_outline_width(btn, 0, LV_STATE_PRESSED);
+  lv_obj_set_style_shadow_width(btn, 0, LV_STATE_PRESSED);
+  lv_obj_set_style_outline_width(btn, 0, LV_STATE_FOCUSED);
+  lv_obj_set_style_border_width(btn, 0, LV_STATE_FOCUSED);
+  lv_obj_set_style_shadow_width(btn, 0, LV_STATE_FOCUSED);
+}
+
+static void onDropdownOpened(lv_event_t* e) {
+  lv_obj_t* dd   = (lv_obj_t*)lv_event_get_target(e);
+  lv_obj_t* list = lv_dropdown_get_list(dd);
+  if (!list) return;
+  lv_obj_set_style_shadow_width(list, 0, 0);
+  lv_obj_set_style_shadow_opa(list, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(list, 1, 0);
+  lv_obj_set_style_border_color(list, T->border, 0);
+  lv_obj_set_style_bg_color(list, T->dim, 0);
+  lv_obj_set_style_bg_opa(list, LV_OPA_COVER, 0);
+  lv_obj_set_style_text_color(list, T->textPrimary, 0);
+  lv_obj_set_style_text_font(list, &lv_font_montserrat_10, 0);
+  lv_obj_set_style_outline_width(list, 0, 0);
+  lv_obj_set_style_radius(list, 4, 0);
+  lv_obj_set_style_max_height(list, 120, 0);
+}
+
+const char* getMarketStateByTime() {
+  time_t now;
+  time(&now);
+  struct tm* ti = localtime(&now);
+  if (!ti || ti->tm_year < 120) {
+    return nullptr;
+  }
+  int dow = ti->tm_wday;
+  if (dow == 0 || dow == 6) return "CLOSED";
+  int hm = ti->tm_hour * 100 + ti->tm_min;
+  if (hm >= 400  && hm < 930)  return "PRE";
+  if (hm >= 930  && hm < 1600) return "REGULAR";
+  if (hm >= 1600 && hm < 2000) return "POST";
+  return "CLOSED";
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(400);
+  Serial.printf("\n\n=== %s v%s ===\n", APP_NAME, FW_VERSION);
+  Serial.printf("[Heap] Free: %u bytes (internal)\n", ESP.getFreeHeap());
+  if (psramFound()) {
+    Serial.printf("[Heap] PSRAM: %u bytes (not required by this version)\n",
+                  ESP.getFreePsram());
+  } else {
+    Serial.println("[Heap] No PSRAM — using zero-heap streaming parser for 1D");
+  }
+
+  ledc_compat_attach(TFT_BL_PIN, 5000, 8);
+  ledc_compat_write(TFT_BL_PIN, 220);
+
+  setupDisplay();
+
+  touchSPI.begin(TOUCH_CLK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS_PIN);
+  touch.begin(touchSPI);
+  touch.setRotation(1);
+
+  setupLVGL();
+
+  dataMutex  = xSemaphoreCreateMutex();
+  cacheMutex = xSemaphoreCreateMutex();
+  memset(gCache, 0, sizeof(gCache));
+
+  loadPrefs();
+  applyBrightness(features.brightnessLevel);
+
+  if (strlen(wifiSSID) == 0) {
+    showWiFiPortal();
+  } else {
+    wifiConnected = connectWiFi();
+    if (!wifiConnected) showWiFiPortal();
+  }
+
+  if (wifiConnected) {
+    configTzTime(TZ_STRING, NTP_SERVER1, NTP_SERVER2);
+    Serial.print("[NTP] Syncing");
+    unsigned long ntpStart = millis();
+    while (millis() - ntpStart < 5000) {
+      time_t now; time(&now);
+      struct tm* ti = localtime(&now);
+      if (ti && ti->tm_year >= 120) {
+        Serial.printf(" OK (%d)\n", 1900 + ti->tm_year);
+        break;
+      }
+      delay(500);
+      Serial.print(".");
+    }
+    Serial.println();
+  }
+
+  if (stockCount == 0) {
+    const char* def[] = {"SPY","AAPL","TSLA","NVDA","MSFT","META"};
+    for (int i = 0; i < 6; i++) addStock(def[i]);
+    savePrefs();
+  }
+
+  doCreateMainScreen();
+  lv_disp_load_scr(mainScreen);
+  doPopulateMainScreen();
+
+  xTaskCreatePinnedToCore(fetchTask, "fetch", 28672,
+                          NULL, 2, &fetchTaskHandle, 0);
+
+  lastRefreshMs = millis();
+  lastRotateMs  = millis();
+  touchReleasedMs = millis();
+
+  if (wifiConnected && stockCount > 0) {
+    delay(200);
+    xTaskNotifyGive(fetchTaskHandle);
+  }
+}
+
+void loop() {
+  handleTouchEvent();
+
+  if (pendingSettingsRebuild && !pendingMainScreen && appState == STATE_SETTINGS) {
+    pendingSettingsRebuild = false;
+    rebuildSettingsInPlace();
+  }
+
+  lv_tick_inc(5);
+  lv_timer_handler();
+
+  if (needsUIRefresh && mainScreen && appState == STATE_MAIN) {
+    needsUIRefresh = false;
+    updateUILabels();
+  }
+  if (needsChartRedraw && chartWidget && appState == STATE_MAIN) {
+    needsChartRedraw = false;
+    updateChartSeries();
+  }
+
+  if (pendingMainScreen && !needsUIRefresh && !needsChartRedraw) {
+    pendingMainScreen      = false;
+    pendingSettingsRebuild = false;
+    needsUIRefresh         = false;
+    needsChartRedraw       = false;
+
+    appState = STATE_MAIN;
+
+    lv_obj_t* oldMain     = mainScreen;
+    lv_obj_t* oldSettings = settingsScreen;
+
+    settingsKeyboard = nullptr;
+    nullMainHandles();
+    mainScreen     = nullptr;
+    settingsScreen = nullptr;
+
+    doCreateMainScreen();
+    lv_disp_load_scr(mainScreen);
+    doPopulateMainScreen();
+
+    if (oldSettings) lv_obj_del(oldSettings);
+    if (oldMain)     lv_obj_del(oldMain);
+
+    bool cacheStale = true;
+    if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      CacheEntry& ce = gCache[selectedStock][selectedPeriod];
+      if (ce.fetched &&
+          (millis() - ce.fetchedAtMs) <
+          (unsigned long)(features.refreshIntervalSec * 1000UL)) {
+        cacheStale = false;
+      }
+      xSemaphoreGive(cacheMutex);
+    }
+    if (cacheStale && fetchTaskHandle) {
+      xTaskNotifyGive(fetchTaskHandle);
+    }
+  }
+
+  if (pendingSettingsScreen) {
+    pendingSettingsScreen = false;
+    appState = STATE_SETTINGS;
+
+    lbl_brightness_val = lbl_refresh_val = lbl_rotate_val = nullptr;
+    settingsMsgLabel = settingsCompDropdown = settingsSearchTA = nullptr;
+    settingsKeyboard = nullptr;
+
+    if (settingsScreen) {
+      lv_obj_t* old = settingsScreen;
+      settingsScreen = nullptr;
+      lv_obj_del_async(old);
+    }
+
+    for (int i = 0; i < 3; i++) lv_timer_handler();
+
+    doCreateSettingsScreen();
+    lv_disp_load_scr(settingsScreen);
+  }
+
+  if (features.autoRotate && appState == STATE_MAIN &&
+      stockCount > 1 && !dataLoading) {
+    if (millis() - lastRotateMs >
+        (unsigned long)(features.autoRotateSecs * 1000UL)) {
+      lastRotateMs = millis();
+      selectedStock = (selectedStock + 1) % stockCount;
+      if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (gCache[selectedStock][selectedPeriod].fetched) {
+          xSemaphoreTake(dataMutex, portMAX_DELAY);
+          stockInfo  = gCache[selectedStock][selectedPeriod].info;
+          chartData  = gCache[selectedStock][selectedPeriod].chart;
+          fetchError = false;
+          xSemaphoreGive(dataMutex);
+        }
+        xSemaphoreGive(cacheMutex);
+      }
+      pendingMainScreen = true;
+    }
+  }
+
+  if (!inWiFiPortal && !dataLoading && stockCount > 0 &&
+      millis() - lastRefreshMs >
+      (unsigned long)(features.refreshIntervalSec * 1000UL)) {
+    lastRefreshMs = millis();
+    xTaskNotifyGive(fetchTaskHandle);
+  }
+
+  tickFlipAnim();
+  vTaskDelay(pdMS_TO_TICKS(5));
+}
+
+void setupDisplay() {
+  tft.init();
+  tft.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+}
+
+void setupLVGL() {
+  lv_init();
+  lvgl_disp = lv_display_create(SCR_W, SCR_H);
+  lv_display_set_buffers(lvgl_disp, (uint8_t*)gDrawBuf, NULL,
+                         BUF_BYTES, LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_flush_cb(lvgl_disp, lvgl_flush_cb);
+  lv_display_set_color_format(lvgl_disp, LV_COLOR_FORMAT_RGB565);
+
+  lvgl_indev = lv_indev_create();
+  lv_indev_set_type(lvgl_indev, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_read_cb(lvgl_indev, lvgl_read_cb);
+  lv_indev_set_scroll_limit(lvgl_indev, 20);
+  lv_indev_set_scroll_throw(lvgl_indev, 5);
+}
+
+void applyBrightness(int level) {
+  ledc_compat_write(TFT_BL_PIN, (uint32_t)constrain(level, 20, 255));
+}
+
+void handleTouchEvent() {
+  bool hw = touch.tirqTouched() && touch.touched();
+
+  if (hw && !touchPhysical) {
+    if (millis() - touchReleasedMs >= TOUCH_DEBOUNCE_MS) {
+      TS_Point p = touch.getPoint();
+      touchX = constrain(map(p.x, TS_MINX, TS_MAXX, 0, SCR_W), 0, SCR_W-1);
+      touchY = constrain(map(p.y, TS_MINY, TS_MAXY, 0, SCR_H), 0, SCR_H-1);
+      touchLvglPressed = true;
+      touchConsumed    = false;
+
+      if (appState == STATE_MAIN) {
+        bool inContentZone = (touchY > NAV_H) && (touchY < TIME_Y);
+        if (inContentZone) {
+          s_holdActive  = true;
+          s_holdStartMs = millis();
+        } else {
+          s_holdActive = false;
+        }
+      } else {
+        s_holdActive = false;
+      }
+    }
+    touchPhysical = true;
+
+  } else if (hw && touchPhysical) {
+    if (touch.tirqTouched()) {
+      TS_Point p = touch.getPoint();
+      touchX = constrain(map(p.x, TS_MINX, TS_MAXX, 0, SCR_W), 0, SCR_W-1);
+      touchY = constrain(map(p.y, TS_MINY, TS_MAXY, 0, SCR_H), 0, SCR_H-1);
+    }
+
+    if (s_holdActive && appState == STATE_MAIN) {
+      if ((millis() - s_holdStartMs) >= HOLD_MS) {
+        s_holdActive = false;
+        pendingSettingsScreen = true;
+      }
+    }
+
+  } else if (!hw && touchPhysical) {
+    touchPhysical    = false;
+    touchLvglPressed = false;
+    touchConsumed    = false;
+    touchReleasedMs  = millis();
+    s_holdActive     = false;
+  }
+}
+
+void nullMainHandles() {
+  lbl_symbol = lbl_price = lbl_arrow = lbl_change = nullptr;
+  lbl_status = lbl_badge = lbl_lastupd = lbl_volume = lbl_range = nullptr;
+  chartWidget = nullptr;
+}
+
+void triggerFlipAnim(const char* to) {
+  if (!lbl_price) return;
+  strncpy(flipTo, to, sizeof(flipTo)-1);
+  flipTo[sizeof(flipTo)-1] = '\0';
+  flipStep   = 0;
+  flipActive = true;
+  flipLastMs = millis();
+}
+
+static char flipBuf[28];
+
+void tickFlipAnim() {
+  if (!flipActive || !lbl_price) return;
+  if (millis() - flipLastMs < 55) return;
+  flipLastMs = millis();
+  flipStep++;
+  if (flipStep >= FLIP_STEPS) {
+    lv_label_set_text(lbl_price, flipTo);
+    flipActive = false;
+    return;
+  }
+  int len = (int)strlen(flipTo);
+  int revealed = (flipStep * len) / FLIP_STEPS;
+  int fcLen = (int)strlen(FLIP_CHARS);
+  for (int i = 0; i < len && i < 27; i++) {
+    if (i < revealed) flipBuf[i] = flipTo[i];
+    else flipBuf[i] = FLIP_CHARS[(flipStep * 3 + i * 7) % fcLen];
+  }
+  flipBuf[len] = '\0';
+  lv_label_set_text(lbl_price, flipBuf);
+}
+
+void doCreateMainScreen() {
+  flipActive = false;
+  nullMainHandles();
+
+  mainScreen = lv_obj_create(NULL);
+  if (!mainScreen) { Serial.println("[UI] mainScreen alloc failed"); return; }
+  lv_obj_set_size(mainScreen, SCR_W, SCR_H);
+  makeSolid(mainScreen, T->bg);
+  lv_obj_set_style_pad_all(mainScreen, 0, 0);
+
+  lv_obj_t* nav = lv_obj_create(mainScreen);
+  if (!nav) { Serial.println("[UI] nav alloc failed"); return; }
+  lv_obj_set_pos(nav, 0, NAV_Y);
+  lv_obj_set_size(nav, SCR_W, NAV_H);
+  makeSolid(nav, T->surface);
+  lv_obj_set_style_pad_all(nav, 0, 0);
+
+  bool showDot = (stockCount < MAX_STOCKS);
+
+  static const int NAV_OUTER_PAD = 3;
+  static const int DOT_W         = 7;
+  static const int DOT_GAP       = 5;
+  static const int TICKER_PAD    = 4;
+  static const int BTN_GAP       = 3;
+
+  int tickerBarW;
+  if (showDot) {
+    tickerBarW = SCR_W - NAV_OUTER_PAD - DOT_GAP - DOT_W - NAV_OUTER_PAD;
+  } else {
+    tickerBarW = SCR_W - NAV_OUTER_PAD - NAV_OUTER_PAD;
+  }
+  if (tickerBarW < 60) tickerBarW = 60;
+
+  if (showDot) {
+    lv_obj_t* dot = lv_obj_create(nav);
+    if (dot) {
+      lv_obj_set_size(dot, DOT_W, DOT_W);
+      lv_obj_set_pos(dot, NAV_OUTER_PAD + tickerBarW + DOT_GAP,
+                     (NAV_H - DOT_W) / 2);
+      lv_obj_set_style_bg_color(dot, wifiConnected ? T->accent : T->danger, 0);
+      lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+      lv_obj_set_style_border_width(dot, 0, 0);
+      lv_obj_set_style_outline_width(dot, 0, 0);
+      lv_obj_set_style_radius(dot, 4, 0);
+      lv_obj_set_style_shadow_width(dot, 0, 0);
+      lv_obj_set_scrollbar_mode(dot, LV_SCROLLBAR_MODE_OFF);
+    }
+  }
+
+  lv_obj_t* tickerBar = lv_obj_create(nav);
+  if (!tickerBar) { Serial.println("[UI] tickerBar alloc failed"); return; }
+  lv_obj_set_pos(tickerBar, NAV_OUTER_PAD, (NAV_H - 24) / 2);
+  lv_obj_set_size(tickerBar, tickerBarW, 24);
+  makeBase(tickerBar);
+  lv_obj_set_style_bg_color(tickerBar, T->surface, 0);
+  lv_obj_set_style_bg_opa(tickerBar, LV_OPA_COVER, 0);
+  lv_obj_set_style_pad_left(tickerBar,  TICKER_PAD, 0);
+  lv_obj_set_style_pad_right(tickerBar, TICKER_PAD, 0);
+  lv_obj_set_style_pad_top(tickerBar,   0, 0);
+  lv_obj_set_style_pad_bottom(tickerBar, 0, 0);
+  lv_obj_set_flex_flow(tickerBar, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(tickerBar, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_scrollbar_mode(tickerBar, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(tickerBar, LV_DIR_NONE);
+  lv_obj_clear_flag(tickerBar, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_add_flag(tickerBar, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+  int n = min(stockCount, MAX_STOCKS);
+  int available = tickerBarW - 2 * TICKER_PAD;
+  int gapTotal  = (n > 1) ? (n - 1) * BTN_GAP : 0;
+  int btnW = (n > 0) ? ((available - gapTotal) / n) : available;
+  if (btnW < 24) btnW = 24;
+
+  for (int i = 0; i < n; i++) {
+    bool active = (i == selectedStock);
+
+    lv_obj_t* btn = lv_btn_create(tickerBar);
+    if (!btn) continue;
+    lv_obj_set_height(btn, 22);
+    lv_obj_set_width(btn, btnW);
+    lv_obj_set_style_radius(btn, 11, 0);
+    makeCleanBtn(btn, active ? T->accent : T->dim);
+    lv_obj_set_style_pad_hor(btn, 2, 0);
+    lv_obj_set_style_pad_ver(btn, 0, 0);
+    lv_obj_set_style_pad_hor(btn, 2, LV_STATE_PRESSED);
+    lv_obj_set_style_pad_ver(btn, 0, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, 11, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, 11, LV_STATE_FOCUSED);
+    lv_obj_add_event_cb(btn, onTickerBtnClick,
+                         LV_EVENT_CLICKED, (void*)(intptr_t)i);
+
+    lv_obj_t* lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, stockSymbols[i]);
+    lv_obj_set_style_text_color(lbl, active ? T->bg : T->textSecondary, 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_10, 0);
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(lbl, btnW - 4);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(lbl);
+  }
+
+  lv_obj_t* info = lv_obj_create(mainScreen);
+  if (!info) { Serial.println("[UI] info alloc failed"); return; }
+  lv_obj_set_pos(info, 0, INFO_Y);
+  lv_obj_set_size(info, SCR_W, INFO_H);
+  makeSolid(info, T->bg);
+  lv_obj_set_style_pad_hor(info, 10, 0);
+  lv_obj_set_style_pad_ver(info, 3, 0);
+  lv_obj_set_flex_flow(info, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(info, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_add_flag(info, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+  lv_obj_t* left = lv_obj_create(info);
+  makeBase(left);
+  lv_obj_set_size(left, 162, INFO_H - 6);
+  lv_obj_set_style_pad_row(left, 0, 0);
+  lv_obj_set_flex_flow(left, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(left, LV_FLEX_ALIGN_CENTER,
+                         LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+  lv_obj_t* symRow = lv_obj_create(left);
+  makeBase(symRow);
+  lv_obj_set_width(symRow, LV_PCT(100));
+  lv_obj_set_height(symRow, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(symRow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(symRow, LV_FLEX_ALIGN_START,
+                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(symRow, 4, 0);
+
+  lbl_symbol = lv_label_create(symRow);
+  lv_label_set_text(lbl_symbol,
+                    stockCount > 0 ? stockSymbols[selectedStock] : "---");
+  lv_obj_set_style_text_color(lbl_symbol, T->textPrimary, 0);
+  lv_obj_set_style_text_font(lbl_symbol, &lv_font_montserrat_20, 0);
+
+  if (features.showMarketBadge) {
+    lbl_badge = lv_label_create(symRow);
+    lv_label_set_text(lbl_badge, "");
+    lv_obj_set_style_text_font(lbl_badge, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_color(lbl_badge, T->textSecondary, 0);
+  }
+
+  lbl_change = lv_label_create(left);
+  lv_label_set_text(lbl_change, "---");
+  lv_obj_set_style_text_color(lbl_change, T->textSecondary, 0);
+  lv_obj_set_style_text_font(lbl_change, &lv_font_montserrat_12, 0);
+
+  if (features.showRangeBar) {
+    lbl_range = lv_label_create(left);
+    lv_label_set_text(lbl_range, "");
+    lv_obj_set_style_text_color(lbl_range, T->textSecondary, 0);
+    lv_obj_set_style_text_font(lbl_range, &lv_font_montserrat_10, 0);
+  }
+
+  if (features.showVolume) {
+    lbl_volume = lv_label_create(left);
+    lv_label_set_text(lbl_volume, "");
+    lv_obj_set_style_text_color(lbl_volume, T->textSecondary, 0);
+    lv_obj_set_style_text_font(lbl_volume, &lv_font_montserrat_10, 0);
+  }
+
+  lv_obj_t* right = lv_obj_create(info);
+  makeBase(right);
+  lv_obj_set_size(right, 136, INFO_H - 6);
+  lv_obj_set_flex_flow(right, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(right, LV_FLEX_ALIGN_CENTER,
+                         LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_row(right, 0, 0);
+
+  lv_obj_t* priceRow = lv_obj_create(right);
+  makeBase(priceRow);
+  lv_obj_set_width(priceRow, LV_PCT(100));
+  lv_obj_set_height(priceRow, 38);
+  lv_obj_set_flex_flow(priceRow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(priceRow, LV_FLEX_ALIGN_END,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(priceRow, 2, 0);
+
+  lbl_arrow = lv_label_create(priceRow);
+  lv_label_set_text(lbl_arrow, "");
+  lv_obj_set_style_text_font(lbl_arrow, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_color(lbl_arrow, T->accent, 0);
+
+  lv_obj_t* priceBox = lv_obj_create(priceRow);
+  lv_obj_set_size(priceBox, LV_SIZE_CONTENT, 38);
+  makeSolid(priceBox, T->bg);
+  lv_obj_set_style_pad_all(priceBox, 0, 0);
+
+  lbl_price = lv_label_create(priceBox);
+  lv_label_set_text(lbl_price, "$---");
+  lv_obj_set_style_text_color(lbl_price, T->textPrimary, 0);
+  lv_obj_set_style_text_font(lbl_price, &lv_font_montserrat_28, 0);
+  lv_obj_align(lbl_price, LV_ALIGN_RIGHT_MID, 0, 0);
+
+  lbl_lastupd = lv_label_create(right);
+  lv_label_set_text(lbl_lastupd, "");
+  lv_obj_set_style_text_color(lbl_lastupd, T->textSecondary, 0);
+  lv_obj_set_style_text_font(lbl_lastupd, &lv_font_montserrat_10, 0);
+  lv_obj_set_style_text_align(lbl_lastupd, LV_TEXT_ALIGN_RIGHT, 0);
+
+  lbl_status = lv_label_create(mainScreen);
+  lv_obj_set_pos(lbl_status, 0, INFO_Y + INFO_H - 12);
+  lv_obj_set_size(lbl_status, SCR_W, 12);
+  lv_obj_set_style_text_color(lbl_status, T->danger, 0);
+  lv_obj_set_style_text_font(lbl_status, &lv_font_montserrat_10, 0);
+  lv_obj_set_style_text_align(lbl_status, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_text(lbl_status, "");
+
+  chartWidget = lv_chart_create(mainScreen);
+  if (!chartWidget) { Serial.println("[UI] chartWidget alloc failed"); return; }
+  lv_obj_set_pos(chartWidget, 0, CHART_Y);
+  lv_obj_set_size(chartWidget, SCR_W, CHART_H);
+  makeSolid(chartWidget, T->bg);
+  lv_obj_set_style_outline_width(chartWidget, 0, 0);
+  lv_obj_set_style_pad_all(chartWidget, 0, 0);
+  lv_chart_set_div_line_count(chartWidget, features.showGridLines ? 3 : 0, 0);
+  lv_obj_set_style_line_color(chartWidget, T->dim, LV_PART_MAIN);
+  lv_obj_set_style_line_width(chartWidget, 1, LV_PART_MAIN);
+  lv_chart_set_type(chartWidget, LV_CHART_TYPE_LINE);
+  lv_chart_set_point_count(chartWidget, MAX_CHART_PTS);
+  lv_chart_set_range(chartWidget, LV_CHART_AXIS_PRIMARY_Y, 0, 1000);
+
+  lv_obj_t* tbar = lv_obj_create(mainScreen);
+  if (!tbar) { Serial.println("[UI] tbar alloc failed"); return; }
+  lv_obj_set_pos(tbar, 0, TIME_Y);
+  lv_obj_set_size(tbar, SCR_W, TIME_H);
+  makeSolid(tbar, T->surface);
+  lv_obj_set_style_pad_hor(tbar, 8, 0);
+  lv_obj_set_style_pad_ver(tbar, 5, 0);
+  lv_obj_set_style_pad_column(tbar, 4, 0);
+  lv_obj_set_flex_flow(tbar, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(tbar, LV_FLEX_ALIGN_SPACE_EVENLY,
+                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  for (int i = 0; i < PERIOD_COUNT; i++) {
+    bool active = (i == selectedPeriod);
+    lv_obj_t* btn = lv_btn_create(tbar);
+    if (!btn) continue;
+    lv_obj_set_size(btn, 50, 28);
+    makeCleanBtn(btn, active ? T->accent : T->bg);
+    lv_obj_set_style_radius(btn, 14, 0);
+    lv_obj_set_style_radius(btn, 14, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(btn, 14, LV_STATE_FOCUSED);
+    lv_obj_add_event_cb(btn, onPeriodBtnClick,
+                         LV_EVENT_CLICKED, (void*)(intptr_t)i);
+    lv_obj_t* lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, PERIOD_LABELS[i]);
+    lv_obj_set_style_text_color(lbl, active ? T->bg : T->textSecondary, 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+    lv_obj_center(lbl);
+  }
+}
+
+void doPopulateMainScreen() {
+  if (!mainScreen) return;
+
+  if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (gCache[selectedStock][selectedPeriod].fetched) {
+      xSemaphoreTake(dataMutex, portMAX_DELAY);
+      stockInfo  = gCache[selectedStock][selectedPeriod].info;
+      chartData  = gCache[selectedStock][selectedPeriod].chart;
+      fetchError = false;
+      xSemaphoreGive(dataMutex);
+      xSemaphoreGive(cacheMutex);
+      updateUILabels();
+      updateChartSeries();
+    } else {
+      xSemaphoreGive(cacheMutex);
+    }
+  }
+}
+
+void updateUILabels() {
+  if (!mainScreen || lv_scr_act() != mainScreen) return;
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  StockInfo si = stockInfo;
+  bool      err = fetchError;
+  xSemaphoreGive(dataMutex);
+
+  char buf[64];
+
+  if (lbl_symbol)
+    lv_label_set_text(lbl_symbol, si.symbol[0] ? si.symbol : "---");
+
+  if (lbl_badge && features.showMarketBadge) {
+    if (si.valid) {
+      const char* timems = getMarketStateByTime();
+      const char* ms = timems ? timems : si.marketState;
+
+      if (strcmp(ms, "REGULAR") == 0) {
+        lv_label_set_text(lbl_badge, " OPEN");
+        lv_obj_set_style_text_color(lbl_badge, T->accent, 0);
+      } else if (strncmp(ms, "PRE", 3) == 0) {
+        lv_label_set_text(lbl_badge, " PRE");
+        lv_obj_set_style_text_color(lbl_badge, T->textSecondary, 0);
+      } else if (strncmp(ms, "POST", 4) == 0) {
+        lv_label_set_text(lbl_badge, " POST");
+        lv_obj_set_style_text_color(lbl_badge, T->textSecondary, 0);
+      } else {
+        lv_label_set_text(lbl_badge, " CLOSED");
+        lv_obj_set_style_text_color(lbl_badge, T->danger, 0);
+      }
+    } else {
+      lv_label_set_text(lbl_badge, "");
+    }
+  }
+
+  if (lbl_arrow) {
+    if (si.valid) {
+      lv_label_set_text(lbl_arrow,
+        si.changePct >= 0.f ? LV_SYMBOL_UP : LV_SYMBOL_DOWN);
+      lv_obj_set_style_text_color(lbl_arrow,
+        si.changePct >= 0.f ? T->accent : T->danger, 0);
+    } else {
+      lv_label_set_text(lbl_arrow, "");
+    }
+  }
+
+  if (lbl_price) {
+    if (si.valid) {
+      char newP[24];
+      if (si.price >= 10000.f)      snprintf(newP, sizeof(newP), "$%.0f", si.price);
+      else if (si.price >= 1000.f)  snprintf(newP, sizeof(newP), "$%.1f", si.price);
+      else                          snprintf(newP, sizeof(newP), "$%.2f", si.price);
+      const char* cur = lv_label_get_text(lbl_price);
+      if (cur && strcmp(cur, newP) != 0 && !flipActive)
+        triggerFlipAnim(newP);
+      else if (!flipActive)
+        lv_label_set_text(lbl_price, newP);
+      lv_obj_set_style_text_color(lbl_price, T->textPrimary, 0);
+    } else if (err) {
+      if (!flipActive) lv_label_set_text(lbl_price, "$---");
+      lv_obj_set_style_text_color(lbl_price, T->textSecondary, 0);
+    }
+  }
+
+  if (lbl_change) {
+    if (si.valid) {
+      float absPct = fabsf(si.changePct);
+      float absChg = fabsf(si.change);
+      const char* sign = si.changePct >= 0.f ? "+" : "-";
+      if (si.price >= 1000.f)
+        snprintf(buf, sizeof(buf), "%s%.2f%%  %s$%.1f", sign, absPct, sign, absChg);
+      else
+        snprintf(buf, sizeof(buf), "%s%.2f%%  %s$%.2f", sign, absPct, sign, absChg);
+      lv_label_set_text(lbl_change, buf);
+      lv_obj_set_style_text_color(lbl_change,
+        si.changePct >= 0.f ? T->accent : T->danger, 0);
+    } else {
+      lv_label_set_text(lbl_change, dataLoading ? "Fetching..." : "---");
+      lv_obj_set_style_text_color(lbl_change, T->textSecondary, 0);
+    }
+  }
+
+  if (lbl_range && features.showRangeBar) {
+    if (si.valid && si.dayHigh > 0.f && si.dayLow > 0.f) {
+      if (si.dayHigh >= 1000.f)
+        snprintf(buf, sizeof(buf), "L $%.0f  H $%.0f", si.dayLow, si.dayHigh);
+      else
+        snprintf(buf, sizeof(buf), "L $%.2f  H $%.2f", si.dayLow, si.dayHigh);
+      lv_label_set_text(lbl_range, buf);
+    } else {
+      lv_label_set_text(lbl_range, "");
+    }
+  }
+
+  if (lbl_volume && features.showVolume) {
+    if (si.valid && si.volume > 0) {
+      if (si.volume >= 1000000000L)
+        snprintf(buf, sizeof(buf), "Vol %.1fB", si.volume / 1000000000.0);
+      else if (si.volume >= 1000000)
+        snprintf(buf, sizeof(buf), "Vol %.1fM", si.volume / 1000000.0);
+      else if (si.volume >= 1000)
+        snprintf(buf, sizeof(buf), "Vol %.0fK", si.volume / 1000.0);
+      else
+        snprintf(buf, sizeof(buf), "Vol %ld", si.volume);
+      lv_label_set_text(lbl_volume, buf);
+    } else {
+      lv_label_set_text(lbl_volume, "");
+    }
+  }
+
+  if (lbl_lastupd) {
+    if (si.valid && si.lastUpdateTime[0] && si.lastUpdateTime[0] != '-')
+      lv_label_set_text(lbl_lastupd, si.lastUpdateTime);
+    else if (dataLoading)
+      lv_label_set_text(lbl_lastupd, "Loading...");
+    else
+      lv_label_set_text(lbl_lastupd, "");
+  }
+
+  if (lbl_status) {
+    if (err && !si.valid) {
+      snprintf(buf, sizeof(buf), "Data unavailable  %s",
+               (si.lastUpdateTime[0] && si.lastUpdateTime[0] != '-')
+               ? si.lastUpdateTime : "");
+      lv_label_set_text(lbl_status, buf);
+    } else {
+      lv_label_set_text(lbl_status, "");
+    }
+  }
+}
+
+static lv_point_precise_t s_mktLinePts[2];
+
+void updateChartSeries() {
+  if (!chartWidget || !mainScreen || lv_scr_act() != mainScreen) return;
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  ChartData cd = chartData;
+  StockInfo si = stockInfo;
+  xSemaphoreGive(dataMutex);
+
+  lv_chart_series_t* s = lv_chart_get_series_next(chartWidget, NULL);
+  while (s) {
+    lv_chart_series_t* n = lv_chart_get_series_next(chartWidget, s);
+    lv_chart_remove_series(chartWidget, s);
+    s = n;
+  }
+
+  {
+    uint32_t cnt = lv_obj_get_child_count(chartWidget);
+    for (int ci = (int)cnt - 1; ci >= 0; ci--) {
+      lv_obj_t* ch = lv_obj_get_child(chartWidget, ci);
+      if ((intptr_t)lv_obj_get_user_data(ch) == 0xCAFE)
+        lv_obj_del(ch);
+    }
+  }
+
+  if (cd.count < 2) return;
+
+  float span = cd.maxPrice - cd.minPrice;
+  float pad  = (span < 0.01f) ? 1.0f : span * 0.05f;
+  float lo   = cd.minPrice - pad;
+  float hi   = cd.maxPrice + pad;
+  const int SCALE = 1000;
+
+  lv_chart_set_range(chartWidget, LV_CHART_AXIS_PRIMARY_Y, 0, SCALE);
+  lv_chart_set_point_count(chartWidget, cd.count);
+
+  lv_color_t chartColor = (si.changePct >= 0.f) ? T->accent : T->danger;
+
+  lv_chart_series_t* series =
+    lv_chart_add_series(chartWidget, chartColor, LV_CHART_AXIS_PRIMARY_Y);
+
+  lv_obj_set_style_size(chartWidget, 0, 0, LV_PART_INDICATOR);
+  lv_obj_set_style_line_width(chartWidget, 2, LV_PART_ITEMS);
+  lv_obj_set_style_line_color(chartWidget, chartColor, LV_PART_ITEMS);
+
+  if (features.chartFillArea) {
+    lv_obj_set_style_bg_color(chartWidget, chartColor, LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(chartWidget, LV_OPA_20, LV_PART_ITEMS);
+  } else {
+    lv_obj_set_style_bg_opa(chartWidget, LV_OPA_TRANSP, LV_PART_ITEMS);
+  }
+
+  for (int i = 0; i < cd.count; i++) {
+    int32_t v = (int32_t)(((cd.prices[i] - lo) / (hi - lo)) * SCALE);
+    v = constrain(v, 0, SCALE);
+    lv_chart_set_next_value(chartWidget, series, v);
+  }
+
+  if (features.showMarketLine && si.marketOpenIdx > 0 &&
+      si.marketOpenIdx < cd.count) {
+    lv_coord_t lineX = (lv_coord_t)((si.marketOpenIdx * SCR_W) / cd.count);
+    s_mktLinePts[0] = {lineX, 0};
+    s_mktLinePts[1] = {lineX, (lv_coord_t)CHART_H};
+
+    lv_obj_t* mktLine = lv_line_create(chartWidget);
+    if (mktLine) {
+      lv_line_set_points(mktLine, s_mktLinePts, 2);
+      lv_obj_set_style_line_color(mktLine, T->textSecondary, 0);
+      lv_obj_set_style_line_width(mktLine, 1, 0);
+      lv_obj_set_style_line_dash_width(mktLine, 3, 0);
+      lv_obj_set_style_line_dash_gap(mktLine, 3, 0);
+      lv_obj_set_style_line_opa(mktLine, LV_OPA_70, 0);
+      lv_obj_set_user_data(mktLine, (void*)(intptr_t)0xCAFE);
+    }
+  }
+
+  lv_chart_refresh(chartWidget);
+}
+
+static void onTickerBtnClick(lv_event_t* e) {
+  int idx = (intptr_t)lv_event_get_user_data(e);
+  if (idx < 0 || idx >= stockCount || idx == selectedStock) return;
+  selectedStock = idx;
+
+  lastRefreshMs = millis() - (unsigned long)(features.refreshIntervalSec * 1000UL) + 2000UL;
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  fetchError = false;
+  stockInfo.valid = false;
+  xSemaphoreGive(dataMutex);
+
+  if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    if (gCache[selectedStock][selectedPeriod].fetched) {
+      xSemaphoreTake(dataMutex, portMAX_DELAY);
+      stockInfo  = gCache[selectedStock][selectedPeriod].info;
+      chartData  = gCache[selectedStock][selectedPeriod].chart;
+      fetchError = false;
+      xSemaphoreGive(dataMutex);
+    }
+    xSemaphoreGive(cacheMutex);
+  }
+  pendingMainScreen = true;
+}
+
+static void onPeriodBtnClick(lv_event_t* e) {
+  int idx = (intptr_t)lv_event_get_user_data(e);
+  if (idx < 0 || idx >= PERIOD_COUNT || idx == selectedPeriod) return;
+  selectedPeriod = idx;
+
+  lastRefreshMs = millis() - (unsigned long)(features.refreshIntervalSec * 1000UL) + 2000UL;
+
+  if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    if (gCache[selectedStock][selectedPeriod].fetched) {
+      xSemaphoreTake(dataMutex, portMAX_DELAY);
+      stockInfo  = gCache[selectedStock][selectedPeriod].info;
+      chartData  = gCache[selectedStock][selectedPeriod].chart;
+      fetchError = false;
+      xSemaphoreGive(dataMutex);
+    }
+    xSemaphoreGive(cacheMutex);
+  }
+  pendingMainScreen = true;
+}
+
+static lv_obj_t* makeSettingsRow(lv_obj_t* parent) {
+  lv_obj_t* row = lv_obj_create(parent);
+  if (!row) return nullptr;
+  lv_obj_set_width(row, SCR_W - 12);
+  lv_obj_set_height(row, LV_SIZE_CONTENT);
+  lv_obj_set_style_bg_color(row, T->surface, 0);
+  lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_set_style_outline_width(row, 0, 0);
+  lv_obj_set_style_radius(row, 5, 0);
+  lv_obj_set_style_pad_hor(row, 8, 0);
+  lv_obj_set_style_pad_ver(row, 6, 0);
+  lv_obj_set_style_shadow_width(row, 0, 0);
+  lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(row, LV_DIR_NONE);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLL_ELASTIC);
+  lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  return row;
+}
+
+static lv_obj_t* makeToggleRow(lv_obj_t* parent,
+                                const char* label,
+                                bool state,
+                                lv_event_cb_t cb) {
+  lv_obj_t* row = makeSettingsRow(parent);
+  if (!row) return nullptr;
+  lv_obj_set_height(row, 34);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  lv_obj_t* lbl = lv_label_create(row);
+  if (!lbl) return row;
+  lv_label_set_text(lbl, label);
+  lv_obj_set_style_text_color(lbl, T->textPrimary, 0);
+  lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+
+  lv_obj_t* sw = lv_switch_create(row);
+  if (!sw) return row;
+  lv_obj_set_size(sw, 38, 18);
+  lv_obj_set_style_bg_color(sw, T->dim, LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sw, T->accent, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sw, T->accent, LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_style_border_width(sw, 0, LV_PART_MAIN);
+  lv_obj_set_style_outline_width(sw, 0, 0);
+  lv_obj_set_style_outline_width(sw, 0, LV_STATE_FOCUSED);
+  lv_obj_set_style_shadow_width(sw, 0, 0);
+  lv_obj_set_style_shadow_width(sw, 0, LV_STATE_FOCUSED);
+  if (state) lv_obj_add_state(sw, LV_STATE_CHECKED);
+  else        lv_obj_clear_state(sw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+  return row;
+}
+
+static lv_obj_t* makeSliderRow(lv_obj_t* parent,
+                                const char* label,
+                                int val, int minVal, int maxVal,
+                                lv_event_cb_t cb,
+                                lv_obj_t** labelOut) {
+  lv_obj_t* row = makeSettingsRow(parent);
+  if (!row) return nullptr;
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  lv_obj_set_style_pad_row(row, 4, 0);
+
+  lv_obj_t* lbl = lv_label_create(row);
+  if (!lbl) return row;
+  lv_label_set_text(lbl, label);
+  lv_obj_set_style_text_color(lbl, T->textSecondary, 0);
+  lv_obj_set_style_text_font(lbl, &lv_font_montserrat_10, 0);
+  if (labelOut) *labelOut = lbl;
+
+  lv_obj_t* sl = lv_slider_create(row);
+  if (!sl) return row;
+  lv_obj_set_width(sl, (SCR_W - 12) - 16);
+  lv_obj_set_height(sl, 10);
+  lv_slider_set_range(sl, minVal, maxVal);
+  lv_slider_set_value(sl, val, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(sl, T->dim, LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(sl, T->accent, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(sl, T->accent, LV_PART_KNOB);
+  lv_obj_set_style_outline_width(sl, 0, 0);
+  lv_obj_set_style_outline_width(sl, 0, LV_STATE_FOCUSED);
+  lv_obj_set_style_shadow_width(sl, 0, 0);
+  lv_obj_set_style_shadow_width(sl, 0, LV_STATE_FOCUSED);
+  lv_obj_add_event_cb(sl, cb, LV_EVENT_VALUE_CHANGED, NULL);
+  return row;
+}
+
+static void makeSectionLabel(lv_obj_t* parent, const char* title) {
+  lv_obj_t* lbl = lv_label_create(parent);
+  if (!lbl) return;
+  lv_label_set_text(lbl, title);
+  lv_obj_set_style_text_color(lbl, T->accent, 0);
+  lv_obj_set_style_text_font(lbl, &lv_font_montserrat_10, 0);
+  lv_obj_set_style_pad_top(lbl, 6, 0);
+  lv_obj_set_style_pad_bottom(lbl, 2, 0);
+}
+
+static void onTextareaFocused(lv_event_t* e) {
+  if (!settingsKeyboard) return;
+  lv_obj_t* ta = (lv_obj_t*)lv_event_get_target(e);
+  lv_keyboard_set_textarea(settingsKeyboard, ta);
+  lv_obj_clear_flag(settingsKeyboard, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void onTextareaDefocused(lv_event_t* e) {
+  if (!settingsKeyboard) return;
+  lv_obj_add_flag(settingsKeyboard, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void onKeyboardReady(lv_event_t* e) {
+  if (!settingsKeyboard) return;
+  lv_obj_add_flag(settingsKeyboard, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_t* ta = lv_keyboard_get_textarea(settingsKeyboard);
+  if (ta) lv_obj_clear_state(ta, LV_STATE_FOCUSED);
+}
+
+void doCreateSettingsScreen() {
+  lbl_brightness_val = lbl_refresh_val = lbl_rotate_val = nullptr;
+  settingsMsgLabel = settingsCompDropdown = settingsSearchTA = nullptr;
+  settingsKeyboard = nullptr;
+
+  settingsScreen = lv_obj_create(NULL);
+  if (!settingsScreen) { Serial.println("[UI] settingsScreen alloc failed"); return; }
+  lv_obj_set_size(settingsScreen, SCR_W, SCR_H);
+  lv_obj_set_style_bg_color(settingsScreen, T->bg, 0);
+  lv_obj_set_style_bg_opa(settingsScreen, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(settingsScreen, 0, 0);
+  lv_obj_set_style_radius(settingsScreen, 0, 0);
+  lv_obj_set_style_pad_all(settingsScreen, 0, 0);
+  lv_obj_set_scrollbar_mode(settingsScreen, LV_SCROLLBAR_MODE_OFF);
+  lv_obj_set_scroll_dir(settingsScreen, LV_DIR_NONE);
+
+  lv_obj_t* hdr = lv_obj_create(settingsScreen);
+  if (!hdr) return;
+  lv_obj_set_pos(hdr, 0, 0);
+  lv_obj_set_size(hdr, SCR_W, 30);
+  makeSolid(hdr, T->surface);
+  lv_obj_set_style_pad_hor(hdr, 6, 0);
+  lv_obj_set_style_pad_ver(hdr, 0, 0);
+  lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+  lv_obj_t* backBtn = lv_btn_create(hdr);
+  if (backBtn) {
+    lv_obj_set_size(backBtn, 56, 24);
+    makeCleanBtn(backBtn, T->dim);
+    lv_obj_set_style_radius(backBtn, 4, 0);
+    lv_obj_set_style_radius(backBtn, 4, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(backBtn, onSettingsBack, LV_EVENT_CLICKED, NULL);
+    lv_obj_t* bLbl = lv_label_create(backBtn);
+    if (bLbl) {
+      lv_label_set_text(bLbl, LV_SYMBOL_LEFT " Back");
+      lv_obj_set_style_text_color(bLbl, T->accent, 0);
+      lv_obj_set_style_text_font(bLbl, &lv_font_montserrat_10, 0);
+      lv_obj_center(bLbl);
+    }
+  }
+
+  lv_obj_t* tLbl = lv_label_create(hdr);
+  if (tLbl) {
+    lv_label_set_text(tLbl, "Settings");
+    lv_obj_set_style_text_color(tLbl, T->textPrimary, 0);
+    lv_obj_set_style_text_font(tLbl, &lv_font_montserrat_14, 0);
+  }
+
+  lv_obj_t* vLbl = lv_label_create(hdr);
+  if (vLbl) {
+    lv_label_set_text(vLbl, "v" FW_VERSION);
+    lv_obj_set_style_text_color(vLbl, T->textSecondary, 0);
+    lv_obj_set_style_text_font(vLbl, &lv_font_montserrat_10, 0);
+  }
+
+  lv_obj_t* scroll = lv_obj_create(settingsScreen);
+  if (!scroll) return;
+  lv_obj_set_pos(scroll, 0, 30);
+  lv_obj_set_size(scroll, SCR_W, SCR_H - 30);
+  lv_obj_set_style_bg_color(scroll, T->bg, 0);
+  lv_obj_set_style_bg_opa(scroll, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(scroll, 0, 0);
+  lv_obj_set_style_radius(scroll, 0, 0);
+  lv_obj_set_style_pad_hor(scroll, 6, 0);
+  lv_obj_set_style_pad_top(scroll, 4, 0);
+  lv_obj_set_style_pad_bottom(scroll, 8, 0);
+  lv_obj_set_style_pad_row(scroll, 4, 0);
+  lv_obj_set_style_outline_width(scroll, 0, 0);
+  lv_obj_set_style_shadow_width(scroll, 0, 0);
+  lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_ACTIVE);
+  lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
+  lv_obj_set_scroll_snap_y(scroll, LV_SCROLL_SNAP_NONE);
+  lv_obj_clear_flag(scroll, LV_OBJ_FLAG_SCROLL_ELASTIC);
+  lv_obj_clear_flag(scroll, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+  lv_obj_clear_flag(scroll, LV_OBJ_FLAG_SCROLL_ONE);
+  lv_obj_set_flex_flow(scroll, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(scroll, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+  makeSectionLabel(scroll, "WATCHLIST");
+
+  for (int i = 0; i < stockCount; i++) {
+    lv_obj_t* row = makeSettingsRow(scroll);
+    if (!row) continue;
+    lv_obj_set_height(row, 32);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                            LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t* symL = lv_label_create(row);
+    if (symL) {
+      lv_label_set_text(symL, stockSymbols[i]);
+      lv_obj_set_style_text_color(symL,
+        (i == selectedStock) ? T->accent : T->textPrimary, 0);
+      lv_obj_set_style_text_font(symL, &lv_font_montserrat_12, 0);
+      lv_obj_set_flex_grow(symL, 0);
+    }
+
+    if (xSemaphoreTake(cacheMutex, 0) == pdTRUE) {
+      if (gCache[i][selectedPeriod].fetched &&
+          gCache[i][selectedPeriod].info.valid) {
+        float p   = gCache[i][selectedPeriod].info.price;
+        float pct = gCache[i][selectedPeriod].info.changePct;
+        char fullBuf[24];
+        if (p >= 1000.f) snprintf(fullBuf, sizeof(fullBuf), "$%.0f %+.1f%%", p, pct);
+        else             snprintf(fullBuf, sizeof(fullBuf), "$%.2f %+.1f%%", p, pct);
+        lv_obj_t* priceL = lv_label_create(row);
+        if (priceL) {
+          lv_label_set_text(priceL, fullBuf);
+          lv_obj_set_style_text_color(priceL, pct >= 0.f ? T->accent : T->danger, 0);
+          lv_obj_set_style_text_font(priceL, &lv_font_montserrat_10, 0);
+          lv_obj_set_flex_grow(priceL, 1);
+          lv_obj_set_style_text_align(priceL, LV_TEXT_ALIGN_RIGHT, 0);
+        }
+      }
+      xSemaphoreGive(cacheMutex);
+    }
+
+    if (stockCount > 1) {
+      lv_obj_t* delBtn = lv_btn_create(row);
+      if (delBtn) {
+        lv_obj_set_size(delBtn, 32, 20);
+        makeCleanBtn(delBtn, T->danger);
+        lv_obj_set_style_radius(delBtn, 4, 0);
+        lv_obj_set_style_radius(delBtn, 4, LV_STATE_PRESSED);
+        lv_obj_set_style_margin_left(delBtn, 4, 0);
+        lv_obj_add_event_cb(delBtn, onSettingsRemoveStock,
+                             LV_EVENT_CLICKED, (void*)(intptr_t)i);
+        lv_obj_t* dL = lv_label_create(delBtn);
+        if (dL) {
+          lv_label_set_text(dL, LV_SYMBOL_CLOSE);
+          lv_obj_set_style_text_color(dL, T->textPrimary, 0);
+          lv_obj_set_style_text_font(dL, &lv_font_montserrat_10, 0);
+          lv_obj_center(dL);
+        }
+      }
+    }
+  }
+
+  if (stockCount < MAX_STOCKS) {
+    lv_obj_t* ddRow = makeSettingsRow(scroll);
+    if (ddRow) {
+      lv_obj_set_flex_flow(ddRow, LV_FLEX_FLOW_COLUMN);
+      lv_obj_set_flex_align(ddRow, LV_FLEX_ALIGN_START,
+                              LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+      lv_obj_set_style_pad_row(ddRow, 4, 0);
+
+      lv_obj_t* ddLbl = lv_label_create(ddRow);
+      if (ddLbl) {
+        lv_label_set_text(ddLbl, "Add from list:");
+        lv_obj_set_style_text_color(ddLbl, T->textSecondary, 0);
+        lv_obj_set_style_text_font(ddLbl, &lv_font_montserrat_10, 0);
+      }
+
+      settingsCompDropdown = lv_dropdown_create(ddRow);
+      if (settingsCompDropdown) {
+        lv_obj_set_width(settingsCompDropdown, SCR_W - 28);
+        lv_obj_set_height(settingsCompDropdown, 28);
+        lv_obj_set_style_bg_color(settingsCompDropdown, T->dim, 0);
+        lv_obj_set_style_bg_opa(settingsCompDropdown, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(settingsCompDropdown, T->border, 0);
+        lv_obj_set_style_border_width(settingsCompDropdown, 1, 0);
+        lv_obj_set_style_text_color(settingsCompDropdown, T->textPrimary, 0);
+        lv_obj_set_style_text_font(settingsCompDropdown, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_radius(settingsCompDropdown, 4, 0);
+        lv_obj_set_style_pad_hor(settingsCompDropdown, 6, 0);
+        lv_obj_set_style_outline_width(settingsCompDropdown, 0, 0);
+        lv_obj_set_style_outline_width(settingsCompDropdown, 0, LV_STATE_FOCUSED);
+        lv_obj_set_style_shadow_width(settingsCompDropdown, 0, 0);
+        lv_obj_set_style_shadow_opa(settingsCompDropdown, LV_OPA_TRANSP, 0);
+
+        s_compOptions[0] = '\0';
+        size_t remaining = sizeof(s_compOptions) - 1;
+        for (int i = 0; i < (int)COMPANY_COUNT && remaining > 2; i++) {
+          if (i > 0) { strncat(s_compOptions, "\n", remaining); remaining--; }
+          size_t nl = strlen(COMPANY_DB[i].name);
+          if (nl < remaining) {
+            strncat(s_compOptions, COMPANY_DB[i].name, remaining);
+            remaining -= nl;
+          }
+        }
+        lv_dropdown_set_options(settingsCompDropdown, s_compOptions);
+        lv_dropdown_set_text(settingsCompDropdown, "Select company...");
+        lv_obj_add_event_cb(settingsCompDropdown, onCompanySelect,
+                             LV_EVENT_VALUE_CHANGED, NULL);
+        lv_obj_add_event_cb(settingsCompDropdown, onDropdownOpened,
+                             LV_EVENT_CLICKED, NULL);
+      }
+    }
+
+    lv_obj_t* manRow = makeSettingsRow(scroll);
+    if (manRow) {
+      lv_obj_set_height(manRow, 36);
+      lv_obj_set_flex_flow(manRow, LV_FLEX_FLOW_ROW);
+      lv_obj_set_flex_align(manRow, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                              LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+      lv_obj_set_style_pad_column(manRow, 6, 0);
+
+      settingsSearchTA = lv_textarea_create(manRow);
+      if (settingsSearchTA) {
+        lv_obj_set_height(settingsSearchTA, 28);
+        lv_obj_set_width(settingsSearchTA, SCR_W - 28 - 48 - 6 - 12);
+        lv_textarea_set_max_length(settingsSearchTA, 10);
+        lv_textarea_set_one_line(settingsSearchTA, true);
+        lv_textarea_set_placeholder_text(settingsSearchTA, "Ticker e.g. GOOG");
+        lv_obj_set_style_bg_color(settingsSearchTA, T->dim, 0);
+        lv_obj_set_style_bg_opa(settingsSearchTA, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(settingsSearchTA, T->border, 0);
+        lv_obj_set_style_border_width(settingsSearchTA, 1, 0);
+        lv_obj_set_style_text_color(settingsSearchTA, T->textPrimary, 0);
+        lv_obj_set_style_text_font(settingsSearchTA, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_radius(settingsSearchTA, 4, 0);
+        lv_obj_set_style_pad_hor(settingsSearchTA, 6, 0);
+        lv_obj_set_style_pad_ver(settingsSearchTA, 2, 0);
+        lv_obj_set_style_outline_width(settingsSearchTA, 0, 0);
+        lv_obj_set_style_outline_width(settingsSearchTA, 0, LV_STATE_FOCUSED);
+        lv_obj_set_style_shadow_width(settingsSearchTA, 0, 0);
+        lv_obj_add_event_cb(settingsSearchTA, onTextareaFocused,   LV_EVENT_FOCUSED,   NULL);
+        lv_obj_add_event_cb(settingsSearchTA, onTextareaDefocused, LV_EVENT_DEFOCUSED, NULL);
+      }
+
+      lv_obj_t* addBtn = lv_btn_create(manRow);
+      if (addBtn) {
+        lv_obj_set_size(addBtn, 48, 28);
+        makeCleanBtn(addBtn, T->accent);
+        lv_obj_set_style_radius(addBtn, 4, 0);
+        lv_obj_set_style_radius(addBtn, 4, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(addBtn, onSettingsAddStock, LV_EVENT_CLICKED, NULL);
+        lv_obj_t* aL = lv_label_create(addBtn);
+        if (aL) {
+          lv_label_set_text(aL, "+ Add");
+          lv_obj_set_style_text_color(aL, T->bg, 0);
+          lv_obj_set_style_text_font(aL, &lv_font_montserrat_10, 0);
+          lv_obj_center(aL);
+        }
+      }
+    }
+
+    settingsMsgLabel = lv_label_create(scroll);
+    if (settingsMsgLabel) {
+      lv_label_set_text(settingsMsgLabel, "");
+      lv_obj_set_style_text_color(settingsMsgLabel, T->accent, 0);
+      lv_obj_set_style_text_font(settingsMsgLabel, &lv_font_montserrat_10, 0);
+      lv_obj_set_style_pad_left(settingsMsgLabel, 2, 0);
+    }
+  }
+
+  makeSectionLabel(scroll, "DISPLAY");
+  makeToggleRow(scroll, "Auto-rotate stocks", features.autoRotate, onToggleAutoRotate);
+  if (features.autoRotate) {
+    char rotLabel[44];
+    snprintf(rotLabel, sizeof(rotLabel), "Rotate every: %ds", features.autoRotateSecs);
+    makeSliderRow(scroll, rotLabel, features.autoRotateSecs, 2, 30,
+                  onRotateSlider, &lbl_rotate_val);
+  }
+  makeToggleRow(scroll, "OPEN/CLOSED badge", features.showMarketBadge, onToggleMarketBadge);
+  makeToggleRow(scroll, "Day Lo/Hi range bar", features.showRangeBar, onToggleRangeBar);
+  makeToggleRow(scroll, "Show volume", features.showVolume, onToggleVolume);
+
+  makeSectionLabel(scroll, "CHART");
+  makeToggleRow(scroll, "Market open line", features.showMarketLine, onToggleMarketLine);
+  makeToggleRow(scroll, "Area fill", features.chartFillArea, onToggleChartFill);
+  makeToggleRow(scroll, "Grid lines", features.showGridLines, onToggleGridLines);
+
+  makeSectionLabel(scroll, "SYSTEM");
+  {
+    char brLabel[40];
+    snprintf(brLabel, sizeof(brLabel), "Brightness: %d%%",
+             (features.brightnessLevel * 100) / 255);
+    makeSliderRow(scroll, brLabel, features.brightnessLevel, 20, 255,
+                  onBrightnessSlider, &lbl_brightness_val);
+  }
+  {
+    const char* refreshLabels[] = {"10s","30s","1min","5min"};
+    const int   refreshVals[]   = { 10,   30,   60,   300 };
+    int rIdx = 1;
+    for (int i = 0; i < 4; i++)
+      if (features.refreshIntervalSec == refreshVals[i]) rIdx = i;
+    char rLabel[40];
+    snprintf(rLabel, sizeof(rLabel), "Auto-refresh: %s", refreshLabels[rIdx]);
+    makeSliderRow(scroll, rLabel, rIdx, 0, 3,
+                  onRefreshSlider, &lbl_refresh_val);
+  }
+
+  makeSectionLabel(scroll, "NETWORK");
+  lv_obj_t* wifiRow = makeSettingsRow(scroll);
+  if (wifiRow) {
+    lv_obj_set_height(wifiRow, 40);
+    lv_obj_set_flex_flow(wifiRow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(wifiRow, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                            LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t* wLeft = lv_obj_create(wifiRow);
+    if (wLeft) {
+      makeBase(wLeft);
+      lv_obj_set_style_bg_color(wLeft, T->surface, 0);
+      lv_obj_set_style_bg_opa(wLeft, LV_OPA_COVER, 0);
+      lv_obj_set_size(wLeft, LV_SIZE_CONTENT, LV_PCT(100));
+      lv_obj_set_flex_flow(wLeft, LV_FLEX_FLOW_COLUMN);
+      lv_obj_set_flex_align(wLeft, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+      lv_obj_set_flex_grow(wLeft, 1);
+
+      lv_obj_t* wStatus = lv_label_create(wLeft);
+      if (wStatus) {
+        lv_label_set_text(wStatus, wifiConnected ? "WiFi: Connected" : "WiFi: Disconnected");
+        lv_obj_set_style_text_color(wStatus, wifiConnected ? T->accent : T->danger, 0);
+        lv_obj_set_style_text_font(wStatus, &lv_font_montserrat_12, 0);
+      }
+      lv_obj_t* wSSID = lv_label_create(wLeft);
+      if (wSSID) {
+        lv_label_set_text(wSSID, wifiConnected ? wifiSSID : "---");
+        lv_obj_set_style_text_color(wSSID, T->textSecondary, 0);
+        lv_obj_set_style_text_font(wSSID, &lv_font_montserrat_10, 0);
+      }
+    }
+
+    lv_obj_t* wBtn = lv_btn_create(wifiRow);
+    if (wBtn) {
+      lv_obj_set_size(wBtn, 64, 26);
+      makeCleanBtn(wBtn, T->dim);
+      lv_obj_set_style_radius(wBtn, 4, 0);
+      lv_obj_set_style_radius(wBtn, 4, LV_STATE_PRESSED);
+      lv_obj_add_event_cb(wBtn, onSettingsWiFi, LV_EVENT_CLICKED, NULL);
+      lv_obj_t* wBL = lv_label_create(wBtn);
+      if (wBL) {
+        lv_label_set_text(wBL, "Change");
+        lv_obj_set_style_text_color(wBL, T->accent, 0);
+        lv_obj_set_style_text_font(wBL, &lv_font_montserrat_10, 0);
+        lv_obj_center(wBL);
+      }
+    }
+  }
+
+  makeSectionLabel(scroll, "APPEARANCE");
+  lv_obj_t* themeRow = makeSettingsRow(scroll);
+  if (themeRow) {
+    lv_obj_set_height(themeRow, 34);
+    lv_obj_set_flex_flow(themeRow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(themeRow, LV_FLEX_ALIGN_SPACE_BETWEEN,
+                            LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t* thL = lv_label_create(themeRow);
+    if (thL) {
+      lv_label_set_text(thL, lightMode ? "Theme: Light" : "Theme: Dark");
+      lv_obj_set_style_text_color(thL, T->textPrimary, 0);
+      lv_obj_set_style_text_font(thL, &lv_font_montserrat_12, 0);
+    }
+
+    lv_obj_t* thBtn = lv_btn_create(themeRow);
+    if (thBtn) {
+      lv_obj_set_size(thBtn, 56, 24);
+      makeCleanBtn(thBtn, T->accent);
+      lv_obj_set_style_radius(thBtn, 4, 0);
+      lv_obj_set_style_radius(thBtn, 4, LV_STATE_PRESSED);
+      lv_obj_add_event_cb(thBtn, onSettingsTheme, LV_EVENT_CLICKED, NULL);
+      lv_obj_t* thBL = lv_label_create(thBtn);
+      if (thBL) {
+        lv_label_set_text(thBL, lightMode ? "Dark" : "Light");
+        lv_obj_set_style_text_color(thBL, T->bg, 0);
+        lv_obj_set_style_text_font(thBL, &lv_font_montserrat_10, 0);
+        lv_obj_center(thBL);
+      }
+    }
+  }
+
+  settingsKeyboard = lv_keyboard_create(settingsScreen);
+  if (settingsKeyboard) {
+    lv_obj_set_size(settingsKeyboard, SCR_W, 100);
+    lv_obj_align(settingsKeyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_keyboard_set_mode(settingsKeyboard, LV_KEYBOARD_MODE_TEXT_UPPER);
+    lv_obj_set_style_bg_color(settingsKeyboard, T->surface, 0);
+    lv_obj_set_style_bg_opa(settingsKeyboard, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(settingsKeyboard, 0, 0);
+    lv_obj_set_style_shadow_width(settingsKeyboard, 0, 0);
+    lv_obj_set_style_radius(settingsKeyboard, 0, 0);
+    lv_obj_set_style_text_font(settingsKeyboard, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_bg_color(settingsKeyboard, T->dim, LV_PART_ITEMS);
+    lv_obj_set_style_bg_opa(settingsKeyboard, LV_OPA_COVER, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(settingsKeyboard, T->textPrimary, LV_PART_ITEMS);
+    lv_obj_set_style_border_width(settingsKeyboard, 1, LV_PART_ITEMS);
+    lv_obj_set_style_border_color(settingsKeyboard, T->border, LV_PART_ITEMS);
+    lv_obj_set_style_radius(settingsKeyboard, 4, LV_PART_ITEMS);
+    lv_obj_add_event_cb(settingsKeyboard, onKeyboardReady, LV_EVENT_READY,  NULL);
+    lv_obj_add_event_cb(settingsKeyboard, onKeyboardReady, LV_EVENT_CANCEL, NULL);
+    lv_obj_add_flag(settingsKeyboard, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+void rebuildSettingsInPlace() {
+  lbl_brightness_val = lbl_refresh_val = lbl_rotate_val = nullptr;
+  settingsMsgLabel = settingsCompDropdown = settingsSearchTA = nullptr;
+  settingsKeyboard = nullptr;
+
+  if (settingsScreen) {
+    lv_obj_t* blank = lv_obj_create(NULL);
+    if (blank) {
+      lv_obj_set_size(blank, SCR_W, SCR_H);
+      makeSolid(blank, T->bg);
+      lv_disp_load_scr(blank);
+    }
+
+    lv_obj_t* old = settingsScreen;
+    settingsScreen = nullptr;
+    lv_obj_del(old);
+
+    doCreateSettingsScreen();
+    lv_disp_load_scr(settingsScreen);
+
+    if (blank) lv_obj_del_async(blank);
+  } else {
+    doCreateSettingsScreen();
+    lv_disp_load_scr(settingsScreen);
+  }
+}
+
+static void onSettingsBack(lv_event_t* e) {
+  if (settingsKeyboard) {
+    lv_obj_add_flag(settingsKeyboard, LV_OBJ_FLAG_HIDDEN);
+    lv_keyboard_set_textarea(settingsKeyboard, nullptr);
+  }
+  pendingSettingsRebuild = false;
+  savePrefs();
+  appState = STATE_MAIN;
+  mainNeedsRebuildOnReturn = false;
+  nullMainHandles();
+  pendingMainScreen = true;
+}
+
+static void onCompanySelect(lv_event_t* e) {
+  if (!settingsCompDropdown) return;
+  uint32_t idx = lv_dropdown_get_selected(settingsCompDropdown);
+  if (idx >= COMPANY_COUNT) return;
+  const char* ticker = COMPANY_DB[idx].ticker;
+  if (settingsMsgLabel) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Selected: %s", ticker);
+    lv_label_set_text(settingsMsgLabel, buf);
+  }
+  if (settingsSearchTA)
+    lv_textarea_set_text(settingsSearchTA, ticker);
+}
+
+static void onSettingsAddStock(lv_event_t* e) {
+  if (!settingsSearchTA) return;
+  if (stockCount >= MAX_STOCKS) {
+    if (settingsMsgLabel) lv_label_set_text(settingsMsgLabel, "Max 6 stocks");
+    return;
+  }
+  const char* txt = lv_textarea_get_text(settingsSearchTA);
+  if (!txt || strlen(txt) == 0) {
+    if (settingsMsgLabel) lv_label_set_text(settingsMsgLabel, "Enter a symbol");
+    return;
+  }
+  char sym[12] = {};
+  int n = min((int)strlen(txt), 11);
+  for (int i = 0; i < n; i++) sym[i] = toupper((unsigned char)txt[i]);
+  for (int i = 0; i < stockCount; i++) {
+    if (strcmp(stockSymbols[i], sym) == 0) {
+      if (settingsMsgLabel) lv_label_set_text(settingsMsgLabel, "Already in list");
+      return;
+    }
+  }
+  addStock(sym);
+  savePrefs();
+  if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  if (settingsKeyboard) lv_obj_add_flag(settingsKeyboard, LV_OBJ_FLAG_HIDDEN);
+  pendingSettingsRebuild = true;
+}
+
+static void onSettingsRemoveStock(lv_event_t* e) {
+  int idx = (intptr_t)lv_event_get_user_data(e);
+  removeStock(idx);
+  savePrefs();
+  pendingSettingsRebuild = true;
+}
+
+static void onSettingsWiFi(lv_event_t* e) {
+  wifiSSID[0] = '\0'; wifiPass[0] = '\0';
+  savePrefs();
+  showWiFiPortal();
+}
+
+static void onSettingsTheme(lv_event_t* e) {
+  lightMode = !lightMode;
+  T = lightMode ? &lightTheme : &darkTheme;
+  savePrefs();
+  pendingSettingsRebuild = true;
+}
+
+static void onToggleMarketLine(lv_event_t* e) {
+  features.showMarketLine = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  savePrefs();
+  if (chartWidget && appState == STATE_MAIN) needsChartRedraw = true;
+}
+static void onToggleAutoRotate(lv_event_t* e) {
+  features.autoRotate = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  lastRotateMs = millis();
+  savePrefs();
+  pendingSettingsRebuild = true;
+}
+static void onToggleChartFill(lv_event_t* e) {
+  features.chartFillArea = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  savePrefs();
+  if (chartWidget && appState == STATE_MAIN) needsChartRedraw = true;
+}
+static void onToggleMarketBadge(lv_event_t* e) {
+  features.showMarketBadge = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  savePrefs();
+}
+static void onToggleGridLines(lv_event_t* e) {
+  features.showGridLines = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  savePrefs();
+  if (chartWidget && appState == STATE_MAIN)
+    lv_chart_set_div_line_count(chartWidget, features.showGridLines ? 3 : 0, 0);
+}
+static void onToggleRangeBar(lv_event_t* e) {
+  features.showRangeBar = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  savePrefs();
+  mainNeedsRebuildOnReturn = true;
+}
+static void onToggleVolume(lv_event_t* e) {
+  features.showVolume = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  savePrefs();
+  mainNeedsRebuildOnReturn = true;
+}
+
+static void onBrightnessSlider(lv_event_t* e) {
+  features.brightnessLevel = (int)lv_slider_get_value((lv_obj_t*)lv_event_get_target(e));
+  applyBrightness(features.brightnessLevel);
+  savePrefs();
+  if (lbl_brightness_val) {
+    char buf[40];
+    snprintf(buf, sizeof(buf), "Brightness: %d%%",
+             (features.brightnessLevel * 100) / 255);
+    lv_label_set_text(lbl_brightness_val, buf);
+  }
+}
+
+static void onRefreshSlider(lv_event_t* e) {
+  int idx = constrain((int)lv_slider_get_value((lv_obj_t*)lv_event_get_target(e)), 0, 3);
+  const int vals[] = {10, 30, 60, 300};
+  const char* labels[] = {"10s","30s","1min","5min"};
+  features.refreshIntervalSec = vals[idx];
+  savePrefs();
+  if (lbl_refresh_val) {
+    char buf[40];
+    snprintf(buf, sizeof(buf), "Auto-refresh: %s", labels[idx]);
+    lv_label_set_text(lbl_refresh_val, buf);
+  }
+}
+
+static void onRotateSlider(lv_event_t* e) {
+  features.autoRotateSecs = (int)lv_slider_get_value((lv_obj_t*)lv_event_get_target(e));
+  savePrefs();
+  if (lbl_rotate_val) {
+    char buf[40];
+    snprintf(buf, sizeof(buf), "Rotate every: %ds", features.autoRotateSecs);
+    lv_label_set_text(lbl_rotate_val, buf);
+  }
+}
+
+void fetchTask(void* pv) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+
+    if (inWiFiPortal || stockCount == 0) continue;
+
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("[Fetch] WiFi lost, reconnecting...");
+      wifiConnected = connectWiFi();
+      if (!wifiConnected) {
+        xSemaphoreTake(dataMutex, portMAX_DELAY);
+        fetchError = true;
+        xSemaphoreGive(dataMutex);
+        needsUIRefresh = true;
+        continue;
+      }
+    }
+
+    struct FetchJob { int s; int p; };
+    FetchJob jobs[MAX_STOCKS * PERIOD_COUNT];
+    int jobCount = 0;
+
+    jobs[jobCount++] = {selectedStock, selectedPeriod};
+    for (int p = 0; p < PERIOD_COUNT; p++)
+      if (p != selectedPeriod) jobs[jobCount++] = {selectedStock, p};
+    for (int s = 0; s < stockCount; s++) {
+      if (s == selectedStock) continue;
+      jobs[jobCount++] = {s, selectedPeriod};
+    }
+    for (int s = 0; s < stockCount; s++) {
+      if (s == selectedStock) continue;
+      for (int p = 0; p < PERIOD_COUNT; p++)
+        if (p != selectedPeriod) jobs[jobCount++] = {s, p};
+    }
+
+    for (int j = 0; j < jobCount; j++) {
+      if (inWiFiPortal || WiFi.status() != WL_CONNECTED) break;
+
+      int si = jobs[j].s;
+      int pi = jobs[j].p;
+      if (si >= stockCount) continue;
+
+      bool cacheIsFresh = false;
+      if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (gCache[si][pi].fetched &&
+            (millis() - gCache[si][pi].fetchedAtMs) <
+            (unsigned long)(features.refreshIntervalSec * 1000UL)) {
+          cacheIsFresh = true;
+        }
+        xSemaphoreGive(cacheMutex);
+      }
+      if (cacheIsFresh) continue;
+
+      const char* sym  = stockSymbols[si];
+      const char* rng  = PERIOD_RANGE[pi];
+      const char* intv = PERIOD_INTERVAL[pi];
+
+      Serial.printf("[Fetch] %s %s/%s heap=%u (%d/%d)\n",
+                    sym, rng, intv, ESP.getFreeHeap(), j+1, jobCount);
+
+      bool showLoading = false;
+      if (si == selectedStock && pi == selectedPeriod) {
+        bool hasAnyCache = false;
+        if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+          hasAnyCache = gCache[si][pi].fetched;
+          xSemaphoreGive(cacheMutex);
+        }
+        if (!hasAnyCache) {
+          dataLoading    = true;
+          showLoading    = true;
+          needsUIRefresh = true;
+        }
+      }
+
+      bool ok = false;
+      for (int attempt = 1; attempt <= 2 && !ok; attempt++) {
+        if (attempt > 1) vTaskDelay(pdMS_TO_TICKS(3000));
+        ok = fetchStockData(sym, rng, intv, si, pi);
+      }
+
+      if (si == selectedStock && pi == selectedPeriod) {
+        if (showLoading) dataLoading = false;
+        xSemaphoreTake(dataMutex, portMAX_DELAY);
+        fetchError = !ok;
+        xSemaphoreGive(dataMutex);
+        needsUIRefresh   = true;
+        needsChartRedraw = true;
+        lastRefreshMs = millis();
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(900));
+    }
+  }
+}
+
+bool fetchStockData(const char* symbol, const char* range,
+                    const char* interval, int sIdx, int pIdx) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  if (strcmp(range, "1d") == 0) {
+    return fetch1DStreaming(symbol, sIdx, pIdx);
+  }
+
+  if (ESP.getFreeHeap() < HEAP_MIN_DOC) {
+    Serial.printf("[Fetch] Low heap (%u), skipping %s %s\n",
+                  ESP.getFreeHeap(), symbol, range);
+    return false;
+  }
+
+  if (strcmp(range, "5y") == 0) {
+    bool ok = fetchWithJsonDoc(symbol, range, interval, sIdx, pIdx, JSON_PARSE_SIZE);
+    if (!ok && ESP.getFreeHeap() >= 52000) {
+      Serial.printf("[Fetch] Retrying %s %s with 80KB doc\n", symbol, range);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      ok = fetchWithJsonDoc(symbol, range, interval, sIdx, pIdx, 81920);
+    }
+    return ok;
+  }
+
+  return fetchWithJsonDoc(symbol, range, interval, sIdx, pIdx, JSON_PARSE_SIZE);
+}
+
+struct StreamParser {
+  enum { S_SCAN, S_IN_ARRAY, S_IN_VALUE, S_SKIP_NULL } state;
+
+  static const int NEEDLE_LEN = 9;
+  const char* NEEDLE = "\"close\":[";
+  int  nc;
+
+  int  bracketDepth;
+  int  arrayEntryDepth;
+
+  char vbuf[32];
+  int  vlen;
+
+  float prices[MAX_CHART_PTS];
+  int   count;
+
+  void init() {
+    state          = S_SCAN;
+    nc             = 0;
+    bracketDepth   = 0;
+    arrayEntryDepth= 0;
+    vlen           = 0;
+    count          = 0;
+    memset(prices, 0, sizeof(prices));
+  }
+
+  bool feed(char ch) {
+    if (count >= MAX_CHART_PTS) return false;
+
+    if (ch == '[') bracketDepth++;
+    if (ch == ']') {
+      bracketDepth--;
+      if (state == S_IN_ARRAY && bracketDepth < arrayEntryDepth) {
+        state = S_SCAN;
+        return true;
+      }
+    }
+
+    switch (state) {
+
+    case S_SCAN:
+      if (ch == NEEDLE[nc]) {
+        nc++;
+        if (nc == NEEDLE_LEN) {
+          nc             = 0;
+          state          = S_IN_ARRAY;
+          arrayEntryDepth= bracketDepth - 1;
+        }
+      } else {
+        nc = (ch == NEEDLE[0]) ? 1 : 0;
+      }
+      break;
+
+    case S_IN_ARRAY:
+      if (ch == 'n') {
+        state = S_SKIP_NULL;
+        vlen  = 1;
+      } else if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '.') {
+        vbuf[0] = ch;
+        vlen    = 1;
+        state   = S_IN_VALUE;
+      }
+      break;
+
+    case S_IN_VALUE:
+      if ((ch >= '0' && ch <= '9') || ch == '.' ||
+          ch == 'e' || ch == 'E'   ||
+          ch == '-' || ch == '+') {
+        if (vlen < 30) vbuf[vlen++] = ch;
+      } else {
+        vbuf[vlen] = '\0';
+        float val  = strtof(vbuf, nullptr);
+        if (val > 0.f && val < MAX_VALID_PRICE &&
+            !isnan(val) && !isinf(val)) {
+          prices[count++] = val;
+        }
+        vlen  = 0;
+        state = S_IN_ARRAY;
+        feed(ch);
+      }
+      break;
+
+    case S_SKIP_NULL:
+      if (vlen < 4) vlen++;
+      else          state = S_IN_ARRAY;
+      break;
+    }
+
+    return true;
+  }
+};
+
+static const char* findAfter(const char* hay, int hayLen, const char* needle) {
+  int nlen = (int)strlen(needle);
+  if (nlen == 0 || hayLen < nlen) return nullptr;
+  for (int i = 0; i <= hayLen - nlen; i++) {
+    if (memcmp(hay + i, needle, nlen) == 0)
+      return hay + i + nlen;
+  }
+  return nullptr;
+}
+
+static float parseFloatAt(const char* p) {
+  if (!p) return 0.f;
+  while (*p && (*p == ':' || *p == ' ' || *p == '"' || *p == '\t')) p++;
+  if (*p == 'n' || *p == 'N') return 0.f;
+  return strtof(p, nullptr);
+}
+
+static long parseLongAt(const char* p) {
+  if (!p) return 0;
+  while (*p && (*p == ':' || *p == ' ' || *p == '"' || *p == '\t')) p++;
+  if (*p == 'n' || *p == 'N') return 0;
+  return strtol(p, nullptr, 10);
+}
+
+static void parseStringAt(const char* p, char* out, int outLen) {
+  if (!p || outLen < 1) return;
+  out[0] = '\0';
+  while (*p && (*p == ':' || *p == ' ' || *p == '\t')) p++;
+  if (*p == '"') p++;
+  int i = 0;
+  while (*p && *p != '"' && i < outLen - 1)
+    out[i++] = *p++;
+  out[i] = '\0';
+}
+
+bool fetch1DStreaming(const char* symbol, int sIdx, int pIdx) {
+  char url[256];
+  snprintf(url, sizeof(url),
+           "%s%s?range=1d&interval=2m&includePrePost=false",
+           YF_BASE, symbol);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(30);
+
+  HTTPClient http;
+  http.begin(client, url);
+  http.addHeader("User-Agent",
+    "Mozilla/5.0 (compatible; ESP32StockMonitor/9.6)");
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Connection", "close");
+  http.setReuse(false);
+  http.setTimeout(30000);
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("[Fetch1D] HTTP %d for %s\n", code, symbol);
+    http.end();
+    return false;
+  }
+
+  char       metaBuf[META_BUF_SZ + 1];
+  int        metaFilled = 0;
+  StreamParser sp;
+  sp.init();
+
+  WiFiClient* stream  = http.getStreamPtr();
+  int         totalRead = 0;
+  const int   MAX_BODY  = 120000;
+  unsigned long t0 = millis();
+
+  char ioBuf[64];
+
+  while (totalRead < MAX_BODY && millis() - t0 < 28000) {
+    int avail = stream->available();
+    if (avail > 0) {
+      int toRead = min(avail, (int)sizeof(ioBuf));
+      int got    = stream->readBytes(ioBuf, toRead);
+      if (got <= 0) break;
+
+      for (int k = 0; k < got; k++) {
+        char ch = ioBuf[k];
+
+        if (metaFilled < META_BUF_SZ)
+          metaBuf[metaFilled++] = ch;
+
+        sp.feed(ch);
+      }
+      totalRead += got;
+
+      if (sp.count >= MAX_CHART_PTS && metaFilled >= META_BUF_SZ)
+        break;
+
+    } else if (!stream->connected()) {
+      break;
+    } else {
+      vTaskDelay(1);
+    }
+  }
+  http.end();
+
+  metaBuf[metaFilled] = '\0';
+
+  if (totalRead < 50) {
+    Serial.printf("[Fetch1D] Short response (%d B) for %s\n", totalRead, symbol);
+    return false;
+  }
+
+  Serial.printf("[Fetch1D] %s: read %d B, meta %d B, prices %d, heap=%u\n",
+                symbol, totalRead, metaFilled, sp.count, ESP.getFreeHeap());
+
+  const char* p;
+
+  float price = 0.f;
+  p = findAfter(metaBuf, metaFilled, "\"regularMarketPrice\":");
+  if (!p) p = findAfter(metaBuf, metaFilled, "\"regularMarketPrice\" :");
+  price = parseFloatAt(p);
+
+  if (price <= 0.f) {
+    if (sp.count > 0) {
+      price = sp.prices[sp.count - 1];
+      Serial.printf("[Fetch1D] %s: using last close %.2f as price\n",
+                    symbol, price);
+    } else {
+      Serial.printf("[Fetch1D] No price for %s\n", symbol);
+      return false;
+    }
+  }
+
+  float prevClose = 0.f;
+  p = findAfter(metaBuf, metaFilled, "\"chartPreviousClose\":");
+  if (p) prevClose = parseFloatAt(p);
+  if (prevClose <= 0.f) {
+    p = findAfter(metaBuf, metaFilled, "\"previousClose\":");
+    if (p) prevClose = parseFloatAt(p);
+  }
+
+  char marketState[12] = "CLOSED";
+  p = findAfter(metaBuf, metaFilled, "\"marketState\":");
+  if (p) parseStringAt(p, marketState, sizeof(marketState));
+
+  float dayHigh = 0.f;
+  p = findAfter(metaBuf, metaFilled, "\"regularMarketDayHigh\":");
+  if (p) dayHigh = parseFloatAt(p);
+
+  float dayLow = 0.f;
+  p = findAfter(metaBuf, metaFilled, "\"regularMarketDayLow\":");
+  if (p) dayLow = parseFloatAt(p);
+
+  float openPx = 0.f;
+  p = findAfter(metaBuf, metaFilled, "\"regularMarketOpen\":");
+  if (p) openPx = parseFloatAt(p);
+
+  long volume = 0;
+  p = findAfter(metaBuf, metaFilled, "\"regularMarketVolume\":");
+  if (p) volume = parseLongAt(p);
+
+  int   rawCount = sp.count;
+  float* rawPrices = sp.prices;
+
+  if (rawCount == 0) {
+    Serial.printf("[Fetch1D] No valid close prices for %s\n", symbol);
+    return false;
+  }
+
+  float tmpPrices[MAX_CHART_PTS];
+  int   cnt = 0;
+  float mn = 1e9f, mx = -1e9f;
+
+  if (rawCount <= MAX_CHART_PTS) {
+    cnt = rawCount;
+    for (int i = 0; i < cnt; i++) {
+      tmpPrices[i] = rawPrices[i];
+      if (rawPrices[i] < mn) mn = rawPrices[i];
+      if (rawPrices[i] > mx) mx = rawPrices[i];
+    }
+  } else {
+    cnt = MAX_CHART_PTS;
+    for (int i = 0; i < cnt; i++) {
+      int srcIdx = (i * rawCount) / cnt;
+      tmpPrices[i] = rawPrices[srcIdx];
+      if (rawPrices[srcIdx] < mn) mn = rawPrices[srcIdx];
+      if (rawPrices[srcIdx] > mx) mx = rawPrices[srcIdx];
+    }
+  }
+
+  float change    = price - prevClose;
+  float changePct = (prevClose > 0.f) ? (change / prevClose * 100.f) : 0.f;
+  bool  marketOpen = (strcmp(marketState, "REGULAR") == 0);
+  int   marketOpenIdx = (cnt > 15) ? (cnt / 7) : 0;
+
+  char timeStr[12] = "";
+  getTimeString(timeStr, sizeof(timeStr));
+
+  Serial.printf("[Fetch1D] Done: %s $%.2f (%+.2f%%) state=%s vol=%ld pts=%d\n",
+                symbol, price, changePct, marketState, volume, cnt);
+
+  if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    CacheEntry& ce = gCache[sIdx][pIdx];
+    strncpy(ce.info.symbol, symbol, 11);
+    ce.info.symbol[11] = '\0';
+    ce.info.price         = price;
+    ce.info.prevClose     = prevClose;
+    ce.info.change        = change;
+    ce.info.changePct     = changePct;
+    ce.info.marketOpen    = marketOpen;
+    ce.info.valid         = true;
+    ce.info.marketOpenIdx = marketOpenIdx;
+    ce.info.dayHigh       = dayHigh;
+    ce.info.dayLow        = dayLow;
+    ce.info.openPrice     = openPx;
+    ce.info.volume        = volume;
+    strncpy(ce.info.marketState, marketState, 11);
+    ce.info.marketState[11] = '\0';
+    strncpy(ce.info.lastUpdateTime, timeStr, 11);
+    ce.info.lastUpdateTime[11] = '\0';
+
+    ce.chart.count    = cnt;
+    ce.chart.minPrice = mn;
+    ce.chart.maxPrice = mx;
+    memcpy(ce.chart.prices, tmpPrices, cnt * sizeof(float));
+
+    ce.fetched     = true;
+    ce.fetchedAtMs = millis();
+
+    if (sIdx == selectedStock && pIdx == selectedPeriod) {
+      StockInfo si_copy = ce.info;
+      ChartData cd_copy = ce.chart;
+      xSemaphoreGive(cacheMutex);
+      xSemaphoreTake(dataMutex, portMAX_DELAY);
+      stockInfo = si_copy;
+      chartData = cd_copy;
+      xSemaphoreGive(dataMutex);
+    } else {
+      xSemaphoreGive(cacheMutex);
+    }
+  } else {
+    Serial.println("[Fetch1D] cacheMutex timeout");
+    return false;
+  }
+
+  return true;
+}
+
+bool fetchWithJsonDoc(const char* symbol, const char* range,
+                      const char* interval, int sIdx, int pIdx,
+                      size_t docSize) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  char url[256];
+  snprintf(url, sizeof(url),
+           "%s%s?range=%s&interval=%s&includePrePost=false",
+           YF_BASE, symbol, range, interval);
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(30);
+
+  HTTPClient http;
+  http.begin(client, url);
+  http.addHeader("User-Agent",
+    "Mozilla/5.0 (compatible; ESP32StockMonitor/9.6)");
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Connection", "close");
+  http.setReuse(false);
+  http.setTimeout(30000);
+
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    Serial.printf("[Fetch] HTTP %d for %s\n", code, symbol);
+    http.end();
+    return false;
+  }
+
+  DynamicJsonDocument* doc = new (std::nothrow) DynamicJsonDocument(docSize);
+  if (!doc) {
+    Serial.printf("[Fetch] doc alloc %u failed (heap=%u)\n",
+                  (unsigned)docSize, ESP.getFreeHeap());
+    http.end();
+    return false;
+  }
+
+  StaticJsonDocument<JSON_FILTER_SIZE> filter;
+  filter["chart"]["result"][0]["meta"]["regularMarketPrice"]    = true;
+  filter["chart"]["result"][0]["meta"]["chartPreviousClose"]    = true;
+  filter["chart"]["result"][0]["meta"]["previousClose"]         = true;
+  filter["chart"]["result"][0]["meta"]["marketState"]           = true;
+  filter["chart"]["result"][0]["meta"]["regularMarketDayHigh"]  = true;
+  filter["chart"]["result"][0]["meta"]["regularMarketDayLow"]   = true;
+  filter["chart"]["result"][0]["meta"]["regularMarketVolume"]   = true;
+  filter["chart"]["result"][0]["meta"]["regularMarketOpen"]     = true;
+  filter["chart"]["result"][0]["timestamp"]                     = true;
+  filter["chart"]["result"][0]["indicators"]["quote"][0]["close"] = true;
+  filter["chart"]["error"] = true;
+
+  DeserializationError jerr = deserializeJson(
+    *doc, http.getStream(),
+    DeserializationOption::Filter(filter));
+
+  http.end();
+
+  if (jerr) {
+    Serial.printf("[Fetch] JSON err: %s for %s %s\n", jerr.c_str(), symbol, range);
+    delete doc;
+    return false;
+  }
+  if (!(*doc)["chart"]["error"].isNull()) {
+    delete doc;
+    return false;
+  }
+
+  JsonObject meta = (*doc)["chart"]["result"][0]["meta"];
+  if (meta.isNull()) {
+    delete doc;
+    return false;
+  }
+
+  float price = meta["regularMarketPrice"] | 0.0f;
+  if (price <= 0.f) {
+    delete doc;
+    return false;
+  }
+
+  float prevClose = meta["chartPreviousClose"] | 0.0f;
+  if (prevClose <= 0.f) prevClose = meta["previousClose"] | 0.0f;
+
+  float change    = price - prevClose;
+  float changePct = (prevClose > 0.f) ? (change / prevClose * 100.f) : 0.f;
+
+  const char* ms = meta["marketState"] | "CLOSED";
+  bool marketOpen = (strcmp(ms, "REGULAR") == 0);
+
+  Serial.printf("[Fetch] %s state=%s open=%d\n", symbol, ms, marketOpen);
+
+  float dayHigh = meta["regularMarketDayHigh"] | 0.0f;
+  float dayLow  = meta["regularMarketDayLow"]  | 0.0f;
+  float openPx  = meta["regularMarketOpen"]    | 0.0f;
+  long  volume  = meta["regularMarketVolume"]  | (long)0;
+
+  JsonArray tsArr    = (*doc)["chart"]["result"][0]["timestamp"];
+  JsonArray closeArr = (*doc)["chart"]["result"][0]["indicators"]["quote"][0]["close"];
+
+  int rawPts = (int)tsArr.size();
+
+  float* allPrices = (float*)malloc(RAW_MAX_PTS * sizeof(float));
+  if (!allPrices) {
+    Serial.println("[Fetch] malloc failed for allPrices");
+    delete doc;
+    return false;
+  }
+  int rawCount = 0;
+
+  for (int i = 0; i < rawPts && rawCount < RAW_MAX_PTS; i++) {
+    float c = closeArr[i] | -1.0f;
+    if (c > 0.f && c < MAX_VALID_PRICE && !isnan(c)) allPrices[rawCount++] = c;
+  }
+
+  delete doc;
+  doc = nullptr;
+
+  if (rawCount == 0) {
+    Serial.printf("[Fetch] No valid close prices for %s %s\n", symbol, range);
+    free(allPrices);
+    return false;
+  }
+
+  float tmpPrices[MAX_CHART_PTS];
+  int   cnt = 0;
+  float mn = 1e9f, mx = -1e9f;
+
+  if (rawCount <= MAX_CHART_PTS) {
+    cnt = rawCount;
+    for (int i = 0; i < cnt; i++) {
+      tmpPrices[i] = allPrices[i];
+      if (allPrices[i] < mn) mn = allPrices[i];
+      if (allPrices[i] > mx) mx = allPrices[i];
+    }
+  } else {
+    cnt = MAX_CHART_PTS;
+    for (int i = 0; i < cnt; i++) {
+      int srcIdx = (i * rawCount) / cnt;
+      tmpPrices[i] = allPrices[srcIdx];
+      if (allPrices[srcIdx] < mn) mn = allPrices[srcIdx];
+      if (allPrices[srcIdx] > mx) mx = allPrices[srcIdx];
+    }
+  }
+
+  free(allPrices);
+
+  int marketOpenIdx = 0;
+
+  char timeStr[12] = "";
+  getTimeString(timeStr, sizeof(timeStr));
+
+  if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+    CacheEntry& ce = gCache[sIdx][pIdx];
+    strncpy(ce.info.symbol, symbol, 11);
+    ce.info.symbol[11] = '\0';
+    ce.info.price         = price;
+    ce.info.prevClose     = prevClose;
+    ce.info.change        = change;
+    ce.info.changePct     = changePct;
+    ce.info.marketOpen    = marketOpen;
+    ce.info.valid         = true;
+    ce.info.marketOpenIdx = marketOpenIdx;
+    ce.info.dayHigh       = dayHigh;
+    ce.info.dayLow        = dayLow;
+    ce.info.openPrice     = openPx;
+    ce.info.volume        = volume;
+    strncpy(ce.info.marketState, ms, 11);
+    ce.info.marketState[11] = '\0';
+    strncpy(ce.info.lastUpdateTime, timeStr, 11);
+    ce.info.lastUpdateTime[11] = '\0';
+
+    ce.chart.count    = cnt;
+    ce.chart.minPrice = mn;
+    ce.chart.maxPrice = mx;
+    memcpy(ce.chart.prices, tmpPrices, cnt * sizeof(float));
+
+    ce.fetched     = true;
+    ce.fetchedAtMs = millis();
+
+    if (sIdx == selectedStock && pIdx == selectedPeriod) {
+      StockInfo si_copy = ce.info;
+      ChartData cd_copy = ce.chart;
+      xSemaphoreGive(cacheMutex);
+      xSemaphoreTake(dataMutex, portMAX_DELAY);
+      stockInfo = si_copy;
+      chartData = cd_copy;
+      xSemaphoreGive(dataMutex);
+    } else {
+      xSemaphoreGive(cacheMutex);
+    }
+
+    Serial.printf("[Fetch] Done: %s $%.2f (%+.2f%%) state=%s vol=%ld pts=%d\n",
+                  symbol, price, changePct, ms, volume, cnt);
+  } else {
+    Serial.println("[Fetch] cacheMutex timeout");
+    return false;
+  }
+
+  return true;
+}
+
+void createWiFiPortalScreen() {
+  if (wifiPortalScreen) lv_obj_del(wifiPortalScreen);
+  wifiPortalScreen = lv_obj_create(NULL);
+  if (!wifiPortalScreen) return;
+  lv_obj_set_size(wifiPortalScreen, SCR_W, SCR_H);
+  makeSolid(wifiPortalScreen, T->bg);
+  lv_obj_set_flex_flow(wifiPortalScreen, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_flex_align(wifiPortalScreen, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_row(wifiPortalScreen, 6, 0);
+
+  lv_obj_t* t = lv_label_create(wifiPortalScreen);
+  if (t) {
+    lv_label_set_text(t, "WiFi Setup");
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(t, T->accent, 0);
+  }
+
+  lv_obj_t* i = lv_label_create(wifiPortalScreen);
+  if (i) {
+    lv_label_set_text(i,
+      "Connect phone to:\nCYD-StockMonitor\nPassword: stockcyd1\n\n"
+      "Then visit:\n192.168.4.1");
+    lv_obj_set_style_text_align(i, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(i, T->textSecondary, 0);
+    lv_obj_set_style_text_font(i, &lv_font_montserrat_12, 0);
+  }
+}
+
+void showWiFiPortal() {
+  inWiFiPortal = true;
+  appState = STATE_WIFI_PORTAL;
+
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("CYD-StockMonitor", "stockcyd1");
+
+  createWiFiPortalScreen();
+  lv_disp_load_scr(wifiPortalScreen);
+  lv_timer_handler();
+
+  WiFiServer server(80);
+  server.begin();
+
+  const char* HTML =
+    "<!DOCTYPE html><html><head>"
+    "<meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>CYD WiFi Setup</title>"
+    "<style>"
+    "*{margin:0;padding:0;box-sizing:border-box}"
+    "body{background:#0b0f14;color:#fff;font-family:Arial,sans-serif;"
+    "min-height:100vh;display:flex;align-items:center;"
+    "justify-content:center;padding:20px}"
+    ".box{background:#111820;border-radius:12px;padding:36px;"
+    "max-width:400px;width:100%}"
+    "h1{color:#00e676;text-align:center;margin-bottom:8px;font-size:24px}"
+    "p.sub{color:#8a96a3;text-align:center;margin-bottom:28px;font-size:12px}"
+    "label{display:block;color:#8a96a3;margin-top:14px;margin-bottom:5px;font-size:13px}"
+    "input{width:100%;padding:11px;background:#0b0f14;color:#fff;"
+    "border:1px solid #1e2a38;border-radius:6px;font-size:14px}"
+    "input:focus{outline:none;border-color:#00e676}"
+    "button{width:100%;padding:13px;margin-top:20px;background:#00e676;"
+    "color:#000;border:none;border-radius:6px;font-weight:bold;"
+    "cursor:pointer;font-size:15px}"
+    "</style></head><body>"
+    "<div class='box'>"
+    "<h1>CYD Stock Monitor</h1>"
+    "<p class='sub'>WiFi Configuration</p>"
+    "<form method='POST'>"
+    "<label>Network Name (SSID)</label>"
+    "<input type='text' name='ssid' placeholder='Your WiFi network' required maxlength='32'>"
+    "<label>Password</label>"
+    "<input type='password' name='pass' placeholder='Leave blank if open' maxlength='64'>"
+    "<button type='submit'>Connect</button>"
+    "</form></div></body></html>";
+
+  unsigned long start = millis();
+  while (millis() - start < 600000UL) {
+    WiFiClient client = server.available();
+    if (!client) { vTaskDelay(10); continue; }
+
+    String req = "";
+    unsigned long ct = millis();
+    while (client.connected() && millis() - ct < 2000) {
+      if (client.available()) {
+        req += (char)client.read();
+        if (req.length() > 2048) break;
+      }
+    }
+
+    if (req.indexOf("POST") >= 0) {
+      int bs = req.indexOf("\r\n\r\n");
+      if (bs > 0) {
+        String body2 = req.substring(bs + 4);
+        auto extract = [&](const char* key) -> String {
+          String k = String(key) + "=";
+          int p = body2.indexOf(k);
+          if (p < 0) return "";
+          String v = body2.substring(p + k.length());
+          int a = v.indexOf('&');
+          if (a >= 0) v = v.substring(0, a);
+          v.trim();
+          return v;
+        };
+        String s = extract("ssid");
+        String p2 = extract("pass");
+        if (s.length() > 0) s.toCharArray(wifiSSID, sizeof(wifiSSID));
+        p2.toCharArray(wifiPass, sizeof(wifiPass));
+      }
+      client.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+        "Connection: close\r\n\r\n"
+        "<html><body style='background:#0b0f14;color:#fff;"
+        "text-align:center;padding:60px;font-family:Arial'>"
+        "<h1 style='color:#00e676'>Connected!</h1>"
+        "<p style='color:#8a96a3;margin-top:20px'>Rebooting...</p>"
+        "</body></html>");
+      client.stop();
+      server.end();
+      WiFi.softAPdisconnect(true);
+      savePrefs();
+      delay(2000);
+      ESP.restart();
+      return;
+    }
+
+    client.print("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n");
+    client.print(HTML);
+    client.stop();
+  }
+
+  server.end();
+  WiFi.softAPdisconnect(true);
+  inWiFiPortal = false;
+}
+
+bool connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(wifiSSID, wifiPass);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+    delay(500); Serial.print(".");
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[WiFi] Connected: %s\n", WiFi.localIP().toString().c_str());
+    return true;
+  }
+  Serial.println("[WiFi] Failed");
+  return false;
+}
+
+void loadPrefs() {
+  prefs.begin("stockmon", false);
+  stockCount    = prefs.getInt("cnt",   0);
+  selectedStock = prefs.getInt("sel",   0);
+  lightMode     = prefs.getBool("light", false);
+  T             = lightMode ? &lightTheme : &darkTheme;
+  prefs.getString("ssid", wifiSSID, sizeof(wifiSSID));
+  prefs.getString("pass", wifiPass, sizeof(wifiPass));
+  for (int i = 0; i < stockCount && i < MAX_STOCKS; i++) {
+    char k[8]; snprintf(k, sizeof(k), "s%d", i);
+    prefs.getString(k, stockSymbols[i], sizeof(stockSymbols[i]));
+  }
+  features.showMarketLine     = prefs.getBool("fML",  true);
+  features.autoRotate         = prefs.getBool("fAR",  false);
+  features.autoRotateSecs     = prefs.getInt("fARS",  5);
+  features.chartFillArea      = prefs.getBool("fCFA", true);
+  features.showMarketBadge    = prefs.getBool("fMBG", true);
+  features.showGridLines      = prefs.getBool("fGRL", true);
+  features.showRangeBar       = prefs.getBool("fRNG", true);
+  features.showVolume         = prefs.getBool("fVOL", false);
+  features.brightnessLevel    = prefs.getInt("fBRT",  220);
+  features.refreshIntervalSec = prefs.getInt("fRFR",  30);
+  prefs.end();
+  selectedStock = constrain(selectedStock, 0, max(0, stockCount - 1));
+  Serial.printf("[Prefs] %d stocks, light=%d\n", stockCount, lightMode);
+}
+
+void savePrefs() {
+  prefs.begin("stockmon", false);
+  prefs.putInt("cnt",    stockCount);
+  prefs.putInt("sel",    selectedStock);
+  prefs.putBool("light", lightMode);
+  prefs.putString("ssid", wifiSSID);
+  prefs.putString("pass", wifiPass);
+  for (int i = 0; i < stockCount; i++) {
+    char k[8]; snprintf(k, sizeof(k), "s%d", i);
+    prefs.putString(k, stockSymbols[i]);
+  }
+  prefs.putBool("fML",  features.showMarketLine);
+  prefs.putBool("fAR",  features.autoRotate);
+  prefs.putInt("fARS",  features.autoRotateSecs);
+  prefs.putBool("fCFA", features.chartFillArea);
+  prefs.putBool("fMBG", features.showMarketBadge);
+  prefs.putBool("fGRL", features.showGridLines);
+  prefs.putBool("fRNG", features.showRangeBar);
+  prefs.putBool("fVOL", features.showVolume);
+  prefs.putInt("fBRT",  features.brightnessLevel);
+  prefs.putInt("fRFR",  features.refreshIntervalSec);
+  prefs.end();
+}
+
+void addStock(const char* sym) {
+  if (stockCount >= MAX_STOCKS) return;
+  for (int i = 0; i < stockCount; i++)
+    if (strcmp(stockSymbols[i], sym) == 0) return;
+  strncpy(stockSymbols[stockCount], sym, 11);
+  stockSymbols[stockCount][11] = '\0';
+  stockCount++;
+}
+
+void removeStock(int idx) {
+  if (idx < 0 || idx >= stockCount) return;
+
+  if (xSemaphoreTake(cacheMutex, pdMS_TO_TICKS(300)) == pdTRUE) {
+    for (int p = 0; p < PERIOD_COUNT; p++)
+      gCache[idx][p].fetched = false;
+    for (int i = idx; i < stockCount - 1; i++) {
+      memcpy(stockSymbols[i], stockSymbols[i+1], sizeof(stockSymbols[i]));
+      for (int p = 0; p < PERIOD_COUNT; p++)
+        gCache[i][p] = gCache[i+1][p];
+    }
+    for (int p = 0; p < PERIOD_COUNT; p++)
+      gCache[stockCount-1][p].fetched = false;
+    xSemaphoreGive(cacheMutex);
+  }
+
+  stockCount--;
+  if (selectedStock >= stockCount) selectedStock = stockCount - 1;
+  if (selectedStock < 0) selectedStock = 0;
+
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  stockInfo.valid = false;
+  xSemaphoreGive(dataMutex);
+}
+
+void getTimeString(char* buf, int len) {
+  if (len < 1) return;
+  buf[0] = '\0';
+  time_t now; time(&now);
+  struct tm* ti = localtime(&now);
+  if (!ti || ti->tm_year < 120) return;
+  int h = ti->tm_hour, m = ti->tm_min;
+  const char* ampm = h >= 12 ? "PM" : "AM";
+  if (h > 12) h -= 12;
+  if (h == 0) h = 12;
+  snprintf(buf, len, "%d:%02d%s", h, m, ampm);
+}
